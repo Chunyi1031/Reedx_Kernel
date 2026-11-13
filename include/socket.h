@@ -43,6 +43,7 @@
 #define SO_PASSCRED   16
 #define SO_PEERCRED   17
 #define SO_SNDTIMEO   21
+#define SO_ACCEPTCONN 30
 #define SO_RCVTIMEO   20
 #define SO_PASSPIDFD  76
 
@@ -85,6 +86,7 @@ int SockCreate(int family, int type, int proto);//创建socket,返回fd
 int SockPair(int family, int type, int proto, long *fd0, long *fd1);//创建一对已连接的socket
 int SockBind(int fd, const char *path);//绑定路径名
 int SockIsNetlink(int fd);//该fd是否为netlink套接字
+int SockIsUnixBound(int fd);//该socket是否已绑定到unix路径
 int SockBindNetlink(int fd, uint32_t nl_pid, uint32_t nl_groups);//绑定netlink地址
 int SockGetNameNetlink(int fd, uint32_t *out_pid, uint32_t *out_groups);//取netlink本端地址
 int SockListen(int fd, int backlog);//开始监听

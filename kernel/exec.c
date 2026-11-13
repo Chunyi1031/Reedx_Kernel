@@ -21,9 +21,10 @@
 #include <pipe.h>
 
 #define EXEC_STACK_PAGES  2048     //用户栈大小(8MB)
-#define EXEC_MAX_ARGV     32       //最多参数个数
-#define EXEC_MAX_ENVP     32       //最多环境变量个数
-#define EXEC_ARG_MAX      128      //单个参数/环境变量最大长度
+#define EXEC_MAX_ARGV     128      //最多参数个数
+#define EXEC_MAX_ENVP     128      //最多环境变量个数
+#define EXEC_ARG_MAX      1024     //单个参数/环境变量最大长度
+#define EXEC_TMP_PAGES    16       //参数/环境字符串的临时缓冲页数
 
 #define IA32_FS_BASE 0xC0000100
 
@@ -366,9 +367,9 @@ long sys_execve(long path, long argv, long envp, long a4, long a5, long a6){
     char kpath[256];
     if(strncpy_from_user(kpath, (void*)path, 256) < 0)return -EFAULT;
     //分配临时页存放参数字符串
-    void *page = (void*)PHYS_TO_VIRT(Pmm_Malloc(2));
+    void *page = (void*)PHYS_TO_VIRT(Pmm_Malloc(EXEC_TMP_PAGES));
     if(!page)return -ENOMEM;
-    memset(page, 0, 2 * PAGE_SIZE);
+    memset(page, 0, EXEC_TMP_PAGES * PAGE_SIZE);
     char *kargv[EXEC_MAX_ARGV + 1];
     char *kenvp[EXEC_MAX_ENVP + 1];
     char *strbuf = (char*)page;
@@ -379,7 +380,7 @@ long sys_execve(long path, long argv, long envp, long a4, long a5, long a6){
             uintptr_t up;
             if(copy_from_user(&up, (void*)((char**)argv + argc), sizeof(up)))goto err;
             if(!up) break;
-            if((uintptr_t)strbuf - (uintptr_t)page + EXEC_ARG_MAX > 2 * PAGE_SIZE)goto err;
+            if((uintptr_t)strbuf - (uintptr_t)page + EXEC_ARG_MAX > (uintptr_t)EXEC_TMP_PAGES * PAGE_SIZE)goto err;
             if(strncpy_from_user(strbuf, (void*)up, EXEC_ARG_MAX) < 0) goto err;
             kargv[argc] = strbuf;
             strbuf += strlen(strbuf) + 1;
@@ -393,7 +394,7 @@ long sys_execve(long path, long argv, long envp, long a4, long a5, long a6){
             uintptr_t up;
             if(copy_from_user(&up, (void*)((char**)envp + envc), sizeof(up))) goto err;
             if(!up) break;
-            if((uintptr_t)strbuf - (uintptr_t)page + EXEC_ARG_MAX > 2 * PAGE_SIZE) goto err;
+            if((uintptr_t)strbuf - (uintptr_t)page + EXEC_ARG_MAX > (uintptr_t)EXEC_TMP_PAGES * PAGE_SIZE)goto err;
             if(strncpy_from_user(strbuf, (void*)up, EXEC_ARG_MAX) < 0) goto err;
             kenvp[envc] = strbuf;
             strbuf += strlen(strbuf) + 1;
@@ -402,7 +403,7 @@ long sys_execve(long path, long argv, long envp, long a4, long a5, long a6){
     kenvp[envc] = NULL;
     //加载并执行
     int r = do_execve(kpath, argc ? kargv : NULL, envc ? kenvp : NULL);
-    Pmm_Free((void*)VIRT_TO_PHYS((uintptr_t)page), 2);
+    Pmm_Free((void*)VIRT_TO_PHYS((uintptr_t)page), EXEC_TMP_PAGES);
     if(r == 0){
         for(int i = 3;i < MAX_FD;i ++){
             fs_file_t *f = &current_task->files[i];
@@ -416,6 +417,6 @@ long sys_execve(long path, long argv, long envp, long a4, long a5, long a6){
     }
     return r;
 err:
-    Pmm_Free((void*)VIRT_TO_PHYS((uintptr_t)page), 2);
+    Pmm_Free((void*)VIRT_TO_PHYS((uintptr_t)page), EXEC_TMP_PAGES);
     return -EFAULT;
 }

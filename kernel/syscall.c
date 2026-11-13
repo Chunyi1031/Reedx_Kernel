@@ -1106,16 +1106,21 @@ static long stat_of_fd(long fd, stat_t *st){
 		st->st_ctime = (int64_t)now;
 		return 0;
 	}
-	//匿名内存文件,当成普通文件报属性
+	//匿名对象,按实际类型报属性
 	if(current_task->files[fd].anon){
+		anon_obj_t *ao = (anon_obj_t*)current_task->files[fd].anon;
 		memset(st, 0, sizeof(*st));
 		st->st_dev = 1;
 		st->st_ino = (uint64_t)(uintptr_t)current_task->files[fd].anon;
 		st->st_nlink = 1;
-		st->st_mode = S_IFREG | 0600;
-		st->st_size = (int64_t)AnonMemFdSize(current_task->files[fd].anon);
 		st->st_blksize = 4096;
-		st->st_blocks = (st->st_size + 511) / 512;
+		if(ao->kind == ANON_SOCKET && SockIsUnixBound((int)fd)){
+			st->st_mode = S_IFSOCK | 0777;
+		}else{
+			st->st_mode = S_IFREG | 0600;
+			st->st_size = (int64_t)AnonMemFdSize(current_task->files[fd].anon);
+			st->st_blocks = (st->st_size + 511) / 512;
+		}
 		uint64_t now = rtc_get_epoch();
 		st->st_atime = (int64_t)now;
 		st->st_mtime = (int64_t)now;

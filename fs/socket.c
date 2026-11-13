@@ -472,6 +472,12 @@ int SockIsNetlink(int fd){
     return s && (s->family == AF_NETLINK);
 }
 
+//该socket是否已绑定到unix路径
+int SockIsUnixBound(int fd){
+    ksocket_t *s = (ksocket_t*)SockFromFd(fd);
+    return s && (s->family == AF_UNIX) && s->path[0];
+}
+
 //绑定netlink地址
 int SockBindNetlink(int fd, uint32_t nl_pid, uint32_t nl_groups){
     ksocket_t *s = (ksocket_t*)SockFromFd(fd);
@@ -650,6 +656,11 @@ int SockGetOpt(int fd, int level, int optname, void *val, int *len){
         case SO_SNDBUF: case SO_RCVBUF:
             if(*len < 4)return -EINVAL;
             *(int*)val = SKBUF_SIZE;
+            *len = 4;
+            return 0;
+        case SO_ACCEPTCONN:
+            if(*len < 4)return -EINVAL;
+            *(int*)val = s->listening ? 1 : 0;
             *len = 4;
             return 0;
         default:
