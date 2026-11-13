@@ -73,6 +73,7 @@ typedef struct ksockaddr_nl {
 
 //netlink协议号
 #define NETLINK_ROUTE            0
+#define NETLINK_AUDIT            9
 #define NETLINK_KOBJECT_UEVENT   15
 
 //ucred(SO_PEERCRED)

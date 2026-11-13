@@ -287,6 +287,7 @@
 #define ENOTSOCK            88
 #define EDESTADDRREQ        89
 #define EMSGSIZE            90
+#define EPROTONOSUPPORT     93
 #define ESOCKTNOSUPPORT     94
 #define EOPNOTSUPP          95
 #define EAFNOSUPPORT        97
@@ -303,6 +304,7 @@
 #define P_ALL               0
 #define P_PID               1
 #define P_PGID              2
+#define P_PIDFD             3
 
 //close_range选项
 #define CLOSE_RANGE_UNSHARE     2

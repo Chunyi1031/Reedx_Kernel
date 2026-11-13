@@ -391,8 +391,8 @@ static int sk_install(ksocket_t *s, int flags){
 
 //创建socket
 int SockCreate(int family, int type, int proto){
-    (void)proto;
     if((family != AF_UNIX) && (family != AF_NETLINK))return -EAFNOSUPPORT;
+    if((family == AF_NETLINK) && (proto == NETLINK_AUDIT))return -EPROTONOSUPPORT;
     int t = (type & 0xff);
     if(t == SOCK_SEQPACKET)t = SOCK_STREAM;
     if(family == AF_NETLINK)t = SOCK_DGRAM;

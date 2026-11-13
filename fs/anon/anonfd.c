@@ -238,14 +238,19 @@ int AnonSignalFd(uint64_t kmask, int flags){
 typedef struct pidfd_obj {
     anon_obj_t hdr;
     long       pid;
+    _Bool      reported;
 } pidfd_obj_t;
 
-//目标进程不存在(或已终止)即视为可读
+//目标进程终止后只报一次可读
 static short pf_poll(anon_obj_t *o, short want){
     (void)want;
     pidfd_obj_t *p = (pidfd_obj_t*)o;
+    if(p->reported)return 0;
     task_struct *t = TaskFind((pid_t)p->pid);
-    if(!t || t->state == TASK_TERMINATED)return FSPOLL_IN | FSPOLL_HUP;
+    if(!t || t->state == TASK_TERMINATED){
+        p->reported = true;
+        return FSPOLL_IN | FSPOLL_HUP;
+    }
     return 0;
 }
 
@@ -258,7 +263,15 @@ int AnonPidFdOpen(long pid, int flags){
     pidfd_obj_t *p = (pidfd_obj_t*)AnonAlloc(ANON_PIDFD, &g_pf_ops, sizeof(*p));
     if(!p)return -ENOMEM;
     p->pid = pid;
+    p->reported = false;
     return AnonInstallFd(p, flags & 1);
+}
+
+//取pidfd指向的进程号
+long AnonPidFdPid(int fd){
+    pidfd_obj_t *p = (pidfd_obj_t*)AnonFromFd(fd);
+    if(!p || p->hdr.kind != ANON_PIDFD)return -1;
+    return p->pid;
 }
 
 //通过 pidfd 给目标进程发信号

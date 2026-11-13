@@ -58,6 +58,7 @@ int AnonTimerFdGetTime(int fd, uint64_t *value_ns, uint64_t *interval_ns);//查�
 int AnonSignalFd(uint64_t kmask, int flags);//创建signalfd
 int AnonPidFdOpen(long pid, int flags);//打开一个指向进程的pidfd
 int AnonPidFdSignal(int fd, int sig);//通过pidfd给目标进程发信号
+long AnonPidFdPid(int fd);//取pidfd指向的进程号
 int AnonMemFd(int flags);//创建一个匿名内存文件,返回fd
 uint64_t AnonMemFdSize(void *obj);//取匿名内存文件大小
 int64_t AnonSeek(void *obj, int64_t off, int whence);//匿名对象定位

@@ -79,6 +79,26 @@ static inline uint64_t read_cr2(void){ uint64_t v; __asm__ volatile("mov %%cr2,%
 static inline uint64_t read_cr3(void){ uint64_t v; __asm__ volatile("mov %%cr3,%0" : "=r"(v)); return v; }
 static inline uint64_t read_cr4(void){ uint64_t v; __asm__ volatile("mov %%cr4,%0" : "=r"(v)); return v; }
 
+//沿RBP链回溯内核栈上的返回地址
+#define CRASH_KSTACK_BYTES 16384
+static void panic_print(const char *fmt, ...);
+static void dump_backtrace(uint64_t rbp){
+        if(!current_task || !current_task->kernel_stack)return;
+        uintptr_t base  = (uintptr_t)current_task->kernel_stack;
+        uintptr_t limit = base + CRASH_KSTACK_BYTES;
+        int n = 0;
+        while(n < 12 && rbp >= base && rbp + 16 <= limit){
+                uint64_t *fp  = (uint64_t*)rbp;
+                uint64_t  ret = fp[1];//本帧的返回地址
+                if(ret < 0xffff800000100000ULL || ret > 0xffff800100000000ULL)break;
+                panic_print("bt%d=%p\n", n, (void*)ret);
+                uint64_t next = fp[0];//上一层RBP
+                if(next <= rbp)break;
+                rbp = next;
+                n ++;
+        }
+}
+
 //崩溃信息同时打到屏幕和串口
 static void panic_print(const char *fmt, ...){
         char buf[256];
@@ -99,8 +119,12 @@ static void dump_frame(const char *reason, const exc_frame_t *f){
         panic_print("R12=%p R13=%p R14=%p R15=%p\n", (void*)f->r12, (void*)f->r13, (void*)f->r14, (void*)f->r15);
         panic_print("RIP=%p CS=%p RFLAGS=%p SS=%p\n", (void*)f->rip, (void*)f->cs, (void*)f->rflags, (void*)f->ss);
         panic_print("CR0=%p CR2=%p CR3=%p CR4=%p\n", (void*)read_cr0(), (void*)read_cr2(), (void*)read_cr3(), (void*)read_cr4());
-        if(current_task)panic_print("task: pid=%d name=%s kstack=%p\n",(int)current_task->pid, current_task->name, current_task->kernel_stack);
+        if(current_task){
+                panic_print("task: pid=%d name=%s kstack=%p\n",(int)current_task->pid, current_task->name, current_task->kernel_stack);
+                panic_print("mm=%p brk=%p tid_addr=%p\n",(void*)current_task->mm, current_task->mm?(void*)current_task->mm->brk:NULL, (void*)current_task->clear_child_tid);
+        }
         else panic_print("task: none\n");
+        dump_backtrace(f->rbp);
 }
 
 //异常公共分发函数
