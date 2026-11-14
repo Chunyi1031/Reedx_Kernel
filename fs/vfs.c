@@ -83,7 +83,12 @@ static struct dentry *dir_lookup(struct dentry *dir, const char *name){
     if(!dir || !dir->d_inode || !name || !*name)return NULL;
     if((dir->d_inode->i_mode & S_IFMT) != S_IFDIR)return NULL;
     struct dentry *d = d_lookup(dir, name);
-    if(d)return d;
+    if(d){
+        if(d->d_inode)return d;
+        if(dir->d_inode->i_op && dir->d_inode->i_op->lookup)
+            dir->d_inode->i_op->lookup(dir->d_inode, d, 0);
+        return d;
+    }
     if(!dir->d_inode->i_op || !dir->d_inode->i_op->lookup)return NULL;
     d = d_alloc(dir, name);
     if(!d)return NULL;

@@ -36,6 +36,7 @@ extern uint64_t MemDescSize;//内存描述符大小
 UEFI_MEMORY_DESCRIPTOR* AnalysisMemoryMap(const uint32_t num);
 
 int Init_Physical_Memory_Manager();//初始化物理内存管理器
+void* Pmm_MallocVirt(int pages);//分配并直接转成内核虚拟地址
 uint64_t GetMemoryTotalSize();
 uint64_t PmmFreeSize(void);//当前空闲的物理内存字节数
 _Bool Pmm_PhysAllocated(uintptr_t phys);//该物理页是否属于可用内存且已分配

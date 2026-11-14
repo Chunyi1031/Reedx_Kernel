@@ -57,7 +57,7 @@ static void pipe_wake_all(struct list_node *wq){
 
 int pipeCreate(struct pipe **out, int flags){
     //分配管道对象
-    struct pipe *p = (struct pipe*)PHYS_TO_VIRT(Pmm_Malloc(2));
+    struct pipe *p = (struct pipe*)Pmm_MallocVirt(2);
     if(!p)return -ENOMEM;
     //初始化管道对象
     memset(p, 0, 8192);

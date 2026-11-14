@@ -99,7 +99,7 @@ static long sys_getdents64(long fd, long buf, long count, long a4, long a5, long
 	if(fd < 3 || fd >= MAX_FD || !current_task->files[fd].used) return -EBADF;
 	if(count > 32768) count = 32768;
 	int pages = (int)((count + 4095) / 4096);
-	void *kbuf = (void*)PHYS_TO_VIRT(Pmm_Malloc(pages));
+	void *kbuf = Pmm_MallocVirt(pages);
 	if(!kbuf) return -ENOMEM;
 	int n = FsGetdents(&current_task->files[fd], kbuf, (uint64_t)count);
 	if(n < 0){
@@ -285,9 +285,37 @@ static long sys_pread64(long fd, long buf, long count, long off, long a5, long a
 	return total;
 }
 
-/*
- * int rt_sigprocmask(int how, const sigset_t *set, sigset_t *oldset, size_t sigsetsize)
- */
+static long sys_pwrite64(long fd, long buf, long count, long off, long a5, long a6){
+	(void)a5; (void)a6;
+	if(!current_task)return -EBADF;
+	if(count < 0)return -EINVAL;
+	if(fd < 3 || fd >= MAX_FD || !current_task->files[fd].used)return -EBADF;
+	fs_file_t *ff = &current_task->files[fd];
+	if((ff->flags & O_ACCMODE) == O_RDONLY)return -EBADF;
+	if(!ff->anon && !ff->f)return -EINVAL;
+	int64_t old_off;
+	if(ff->anon)old_off = AnonSeek(ff->anon, 0, SEEK_CUR);
+	else old_off = (int64_t)ff->f->f_pos;
+	if(ff->anon)AnonSeek(ff->anon, (int64_t)off, SEEK_SET);
+	else FsSeek(ff, (int64_t)off, SEEK_SET);
+	long total = 0;
+	char kbuf[512];
+	while(total < count){
+		long chunk = count - total;
+		if(chunk > (long)sizeof(kbuf))chunk = sizeof(kbuf);
+		if(copy_from_user(kbuf, (char*)buf + total, (unsigned long)chunk)){ total = -EFAULT; break; }
+		int64_t n;
+		if(ff->anon)n = AnonWrite(ff->anon, kbuf, (uint64_t)chunk);
+		else n = (int64_t)FsWrite(ff, kbuf, (uint64_t)chunk);
+		if(n <= 0){ if(!total)total = (long)n; break; }
+		total += (long)n;
+	}
+	if(ff->anon)AnonSeek(ff->anon, old_off, SEEK_SET);
+	else FsSeek(ff, old_off, SEEK_SET);
+	return total;
+}
+
+//int rt_sigprocmask(int how, const sigset_t *set, sigset_t *oldset, size_t sigsetsize)
 static long sys_rt_sigprocmask(long how, long set, long oldset, long sigsetsize, long a5, long a6){
 	(void)a5; (void)a6;
 	if(!current_task)return -ENOSYS;
@@ -320,7 +348,7 @@ static long sys_open(long path, long flags, long mode, long a4, long a5, long a6
 	//复制路径
 	char kpath[256];
 	if(strncpy_from_user(kpath, (void*)path, 256) < 0)return -EFAULT;
-	if(((int)flags & O_TMPFILE) == O_TMPFILE)return AnonMemFd((int)flags & O_CLOEXEC);//O_TMPFILE,直接开一个匿名内存文件
+	if(((int)flags & O_TMPFILE) == O_TMPFILE)return -EOPNOTSUPP;//不支持O_TMPFILE, 让调用方用临时文件+rename降级
 	//分配文件描述符
 	int fd;
 	for(fd = 3; fd < MAX_FD; fd++) {
@@ -668,7 +696,8 @@ static long sys_statfs(long path, long buf, long a3, long a4, long a5, long a6){
  */
 static long sys_fstatfs(long fd, long buf, long a3, long a4, long a5, long a6){
     (void)a3; (void)a4; (void)a5; (void)a6;
-    if(!current_task || fd < 0 || fd >= MAX_FD || !current_task->files[fd].used)return -EBADF;
+    if(!current_task || fd < 0 || fd >= MAX_FD || !current_task->files[fd].used)
+        return -EBADF;
     if(!buf)return -EFAULT;
     struct inode *inode = current_task->files[fd].inode;
     kstatfs_t st;
@@ -1020,6 +1049,7 @@ static long sys_newstat(long path, long buf, long a3, long a4, long a5, long a6)
 static long sys_openat(long dirfd, long path, long flags, long mode, long a5, long a6){
 	(void)mode; (void)a5; (void)a6;
 	if(!current_task)return -ENOENT;
+	if(((int)flags & O_TMPFILE) == O_TMPFILE)return -EOPNOTSUPP;
 	char kpath[256];
 	long pr = at_read_path(path, kpath, 256);
 	if(pr)return pr;
@@ -1036,8 +1066,8 @@ static long sys_openat(long dirfd, long path, long flags, long mode, long a5, lo
 	if(fd >= MAX_FD)return -ENFILE;
 	fs_file_t *f = &current_task->files[fd];
 	int or = FsOpenAt(dir,name,(int)flags,f);
-    if(or != 0)return or;
-    return fd;
+	if(or != 0)return or;
+	return fd;
 }
 
 /*
@@ -2013,6 +2043,22 @@ static long sys_poll(long fds, long nfds, long timeout, long a4, long a5, long a
 	}
 }
 
+/*
+ * int ppoll(struct pollfd *fds, nfds_t nfds, const struct timespec *tmo, const sigset_t *mask, size_t sz)
+ */
+static long sys_ppoll(long fds, long nfds, long tsp, long a4, long a5, long a6){
+	(void)a4; (void)a5; (void)a6;
+	long timeout = -1;
+	if(tsp){
+		struct { long sec; long nsec; } ts;
+		if(copy_from_user(&ts, (void*)tsp, sizeof(ts)))return -EFAULT;
+		if(ts.sec < 0 || ts.nsec < 0)return -EINVAL;
+		timeout = ts.sec * 1000 + ts.nsec / 1000000;
+		if(ts.nsec % 1000000)timeout ++;
+	}
+	return sys_poll(fds, nfds, timeout, 0, 0, 0);
+}
+
 #define KEP_BATCH 64//栈上分批处理的批大小
 
 typedef struct __attribute__((packed)) kepoll_event_user {
@@ -2768,13 +2814,66 @@ static long sys_pause(long a1, long a2, long a3, long a4, long a5, long a6){
 }
 /*DeepSeek-V4.1-Flash-END*/
 
+static long sys_alarm(long seconds, long a2, long a3, long a4, long a5, long a6){
+	(void)seconds; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6;
+	return 0;
+}
+
+static long sys_noop_ok(long a1, long a2, long a3, long a4, long a5, long a6){
+	(void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6;
+	return 0;
+}
+
+static long sys_fallocate(long fd, long mode, long off, long len, long a5, long a6){
+	(void)a5; (void)a6;
+	if(mode != 0)return -EOPNOTSUPP;
+	if(off < 0 || len <= 0)return -EINVAL;
+	if(!current_task || fd < 0 || fd >= MAX_FD || !current_task->files[fd].used)return -EBADF;
+	if(current_task->files[fd].anon){
+		uint64_t need = (uint64_t)off + (uint64_t)len;
+		if(AnonMemFdSize(current_task->files[fd].anon) >= need)return 0;
+		return AnonTruncate(current_task->files[fd].anon, need) == 0 ? 0 : -EIO;
+	}
+	return 0;
+}
+
+static long sys_xattr_nodata(long a1, long a2, long a3, long a4, long a5, long a6){
+	(void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6;
+	return -ENODATA;
+}
+
+static long sys_xattr_empty(long a1, long a2, long a3, long a4, long a5, long a6){
+	(void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6;
+	return 0;
+}
+
+static long sys_sched_prio_bound(long policy, long a2, long a3, long a4, long a5, long a6){
+	(void)policy; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6;
+	return 0;
+}
+
+static long sys_settimeofday(long tv, long tz, long a3, long a4, long a5, long a6){
+	(void)tv; (void)tz; (void)a3; (void)a4; (void)a5; (void)a6;
+	return 0;
+}
+
+static long sys_flistxattr(long fd, long list, long size, long a4, long a5, long a6){
+	(void)fd; (void)list; (void)size; (void)a4; (void)a5; (void)a6;
+	return 0;
+}
+
+static long sys_xattr_unsupported(long a1, long a2, long a3, long a4, long a5, long a6){
+	(void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6;
+	return -EOPNOTSUPP;
+}
+
 //系统调用表
 typedef long (*syscall_fn)(long, long, long, long, long, long);
 static syscall_fn syscall_table[SYSCALL_TABLE_SIZE];
 
 //系统调用分发器
 long syscall_dispatch(long num, long a1, long a2, long a3, long a5, long a6){
-	if(num < 0 || num >= SYSCALL_TABLE_SIZE)return -ENOSYS;//检查调用号
+	if(num < 0 || num >= SYSCALL_TABLE_SIZE)return -ENOSYS;
     //获取处理函数
 	syscall_fn fn = syscall_table[num];
 	if(!fn)return -ENOSYS;
@@ -2783,6 +2882,7 @@ long syscall_dispatch(long num, long a1, long a2, long a3, long a5, long a6){
 	SignalDeliverUser(ret);//返回用户前投递待处理信号
 	return ret;
 }
+
 
 /*
  * void *brk(void *addr)
@@ -2839,7 +2939,6 @@ static long sys_mmap(long addr, long length, long prot, long flags, long fd, lon
 	if(!current_task || !current_task->mm)return -ENOMEM;
 	if(length <= 0)return -EINVAL;
 	if(offset & (PAGE_SIZE - 1))return -EINVAL;//文件偏移必须页对齐
-	if(flags & MAP_SHARED)return -ENODEV;//暂不支持共享映射
 	fs_file_t *ff = NULL;
 	if((long)fd >= 0 && !(flags & MAP_ANONYMOUS)){
 		//校验fd与读权限
@@ -2870,23 +2969,32 @@ static long sys_mmap(long addr, long length, long prot, long flags, long fd, lon
 	if(vmm_mmap(current_task->mm, vaddr, (uint64_t)length, vm_flags)) return -ENOMEM;
 	//文件映射
 	if(ff){
-		FsSeek(ff, (int64_t)offset, SEEK_SET);
+		if(!ff->anon && !ff->f)return -ENODEV;//管道/控制台等无存储对象
 		uint64_t remain = (uint64_t)length;
 		uint64_t off = 0;
 		const uint64_t BIG = 32 * PAGE_SIZE;
-		void *kbuf = (void*)PHYS_TO_VIRT(Pmm_Malloc(32));
+		void *kbuf = Pmm_MallocVirt(32);
 		if(!kbuf) return -ENOMEM;
+		int64_t saved = 0;
+		if(ff->anon){
+			saved = AnonSeek(ff->anon, 0, SEEK_CUR);
+			AnonSeek(ff->anon, (int64_t)offset, SEEK_SET);
+		}else{
+			FsSeek(ff, (int64_t)offset, SEEK_SET);
+		}
 		while(remain){
 			uint64_t chunk = remain > BIG ? BIG : remain;
-			uint64_t n = FsRead(ff, kbuf, chunk);
-			if(n == 0)break;//EOF，剩余保持零
-			if(mmap_write_mem(current_task->mm, vaddr + off, kbuf, n)){
+			int64_t n = ff->anon ? AnonRead(ff->anon, kbuf, chunk) : (int64_t)FsRead(ff, kbuf, chunk);
+			if(n <= 0)break;//EOF，剩余保持零
+			if(mmap_write_mem(current_task->mm, vaddr + off, kbuf, (uint64_t)n)){
+				if(ff->anon)AnonSeek(ff->anon, saved, SEEK_SET);
 				Pmm_Free((void*)VIRT_TO_PHYS((uintptr_t)kbuf), 32);
 				return -ENOMEM;
 			}
-			off += n;
-			remain -= n;
+			off += (uint64_t)n;
+			remain -= (uint64_t)n;
 		}
+		if(ff->anon)AnonSeek(ff->anon, saved, SEEK_SET);
 		Pmm_Free((void*)VIRT_TO_PHYS((uintptr_t)kbuf), 32);
 	}
 	return (long)vaddr;
@@ -3413,7 +3521,7 @@ static long sys_sendmsg(long fd, long msg, long flags, long a4, long a5, long a6
 	uint64_t ctllen = 0;
 	if(mh.control && mh.controllen){
 		ctllen = mh.controllen > 512 ? 512 : mh.controllen;
-		ctl = (char*)PHYS_TO_VIRT(Pmm_Malloc(1));
+		ctl = Pmm_MallocVirt(1);
 		if(!ctl)return -ENOMEM;
 		if(copy_from_user(ctl, mh.control, (unsigned long)ctllen)){
 			Pmm_Free((void*)VIRT_TO_PHYS((uintptr_t)ctl), 1);
@@ -3455,7 +3563,7 @@ static long sys_recvmsg(long fd, long msg, long flags, long a4, long a5, long a6
 	uint64_t ctlcap = 0;
 	if(mh.control && mh.controllen){
 		ctlcap = mh.controllen > 512 ? 512 : mh.controllen;
-		ctl = (char*)PHYS_TO_VIRT(Pmm_Malloc(1));
+		ctl = (char*)Pmm_MallocVirt(1);
 		if(!ctl)return -ENOMEM;
 		memset(ctl, 0, PAGE_SIZE);
 	}
@@ -3547,6 +3655,7 @@ void InitSyscall(void){
 	syscall_table[SYS_READ]       = sys_read;
 	syscall_table[SYS_WRITE]      = sys_write;
 	syscall_table[SYS_PREAD64]    = sys_pread64;
+	syscall_table[SYS_PWRITE64]   = sys_pwrite64;
 	syscall_table[SYS_GETDENTS64] = sys_getdents64;
 	syscall_table[SYS_OPEN]       = sys_open;
 	syscall_table[SYS_CLOSE]      = sys_close;
@@ -3705,6 +3814,26 @@ void InitSyscall(void){
 	syscall_table[SYS_REBOOT]	  = sys_reboot;
 	syscall_table[SYS_GETRESUID] = sys_getresuid;
 	syscall_table[SYS_GETRESGID] = sys_getresgid;
+	syscall_table[SYS_PPOLL] = sys_ppoll;
+	syscall_table[SYS_MADVISE] = sys_noop_ok;
+	syscall_table[SYS_RT_TGSIGQUEUEINFO] = sys_tgkill;
+	syscall_table[SYS_FALLOCATE] = sys_fallocate;
+	syscall_table[SYS_GETXATTR] = sys_xattr_nodata;
+	syscall_table[SYS_LGETXATTR] = sys_xattr_nodata;
+	syscall_table[SYS_FGETXATTR] = sys_xattr_nodata;
+	syscall_table[SYS_LISTXATTR] = sys_xattr_empty;
+	syscall_table[SYS_LLISTXATTR] = sys_xattr_empty;
+	syscall_table[SYS_FSETXATTR] = sys_xattr_unsupported;
+	syscall_table[SYS_LREMOVEXATTR] = sys_xattr_unsupported;
+	syscall_table[SYS_FREMOVEXATTR] = sys_xattr_unsupported;
+	syscall_table[SYS_MEMBARRIER] = sys_noop_ok;
+	syscall_table[SYS_ALARM] = sys_alarm;
+	syscall_table[SYS_SCHED_GET_PRIORITY_MAX] = sys_sched_prio_bound;
+	syscall_table[SYS_SCHED_GET_PRIORITY_MIN] = sys_sched_prio_bound;
+	syscall_table[SYS_SETTIMEOFDAY] = sys_settimeofday;
+	syscall_table[SYS_FLISTXATTR] = sys_flistxattr;
+	syscall_table[SYS_SETXATTR] = sys_xattr_unsupported;
+	syscall_table[SYS_REMOVEXATTR] = sys_xattr_unsupported;
 	//启用SYSCALL/SYSRET
 	{
 		uint64_t efer = rdmsr(IA32_EFER) | (1ULL << 0);//SCE

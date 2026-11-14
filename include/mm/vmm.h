@@ -83,6 +83,8 @@ vm_area_t* find_vma(mm_struct *mm, uintptr_t addr);
  * @author DeepSeek V4 Pro
  */
 int vmm_mmap(mm_struct *mm, uintptr_t vaddr, uint64_t length, uint64_t flags);
+int vmm_mmap_ex(mm_struct *mm, uintptr_t vaddr, uint64_t length, uint64_t flags, _Bool zero);
+int vmm_mmap_vma(mm_struct *mm, uintptr_t vaddr, uint64_t length, uint64_t flags);
 /**
  * 在mm的地址空间里找一段bytes长的空闲区间
  * @param mm: 地址空间

@@ -66,7 +66,7 @@ static futex_waitq_t *futex_get_waitq(uintptr_t key, int create){
     for(q = futex_hash[h]; q; q = q->next)
         if(q->key == key) return q;
     if(!create) return NULL;
-    q = (futex_waitq_t*)PHYS_TO_VIRT(Pmm_Malloc(1));
+    q = (futex_waitq_t*)Pmm_MallocVirt(1);
     if(!q) return NULL;
     memset(q, 0, 4096);
     q->key = key;

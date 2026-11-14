@@ -148,9 +148,9 @@ static inline _Bool list_has_node(struct list_node *node) {
     for(pos = container_of((head)->next, typeof(*pos), member), tmp = container_of(pos->member.next, typeof(*tmp), member); &pos->member != (head); pos = tmp, tmp = container_of(tmp->member.next, typeof(*tmp), member))
 
 mm_struct* vmm_create_address_space(void){
-    //分配结构体
-    uintptr_t mms_addr = PHYS_TO_VIRT(Pmm_Malloc(1));
-    if(!mms_addr)return NULL;
+    uintptr_t mms_phys = (uintptr_t)Pmm_Malloc(1);
+    if(!mms_phys)return NULL;
+    uintptr_t mms_addr = PHYS_TO_VIRT(mms_phys);
     mm_struct* mm = (mm_struct*)mms_addr;
     memset(mm, 0, sizeof(mm_struct));
     //分配PML4
@@ -322,10 +322,27 @@ static vm_area_t* vma_create(mm_struct *mm, uintptr_t start, uintptr_t end, uint
     vma->vm_mm = mm;
     return vma;
 }
+//链表中每个VMA页都必须还是已分配状态
+static _Bool mm_vma_list_sane(mm_struct *mm) {
+    vm_area_t *chk;
+    list_for_each_entry(chk, &mm->mmap, vm_list) {
+        if(!Pmm_PhysAllocated(VIRT_TO_PHYS((uintptr_t)chk))){
+            printk(PRINTK_ERR"vmm: bogus vma %p in mm %p", (void*)chk, (void*)mm);
+            return false;
+        }
+    }
+    return true;
+}
+
 //将VMA插入mm_struct的VMA链表
 static void vma_insert(mm_struct *mm, vm_area_t *vma) {
     if (!mm || !vma) return;
     spin_lock(&mm->mm_lock);
+    //插入前先自检: 链表里出现已释放的VMA说明物理页被重复分配, 此时再遍历会踩野指针
+    if(!mm_vma_list_sane(mm)) {
+        spin_unlock(&mm->mm_lock);
+        return;
+    }
     struct list_node *pos;
     vm_area_t *cur;
     _Bool inserted = false;
@@ -462,7 +479,7 @@ uintptr_t vmm_find_gap(mm_struct *mm, uintptr_t hint, uint64_t bytes){
 }
 
 //映射一段匿名内存(0成功/-1失败)
-int vmm_mmap(mm_struct *mm, uintptr_t vaddr, uint64_t length, uint64_t flags) {
+int vmm_mmap_ex(mm_struct *mm, uintptr_t vaddr, uint64_t length, uint64_t flags,_Bool zero) {
     if (!mm || !length) return -1;
     vaddr &= PAGE_MASK;
     uint64_t pages = (length + PAGE_SIZE - 1) / PAGE_SIZE;
@@ -476,7 +493,7 @@ int vmm_mmap(mm_struct *mm, uintptr_t vaddr, uint64_t length, uint64_t flags) {
     for (uint64_t i = 0; i < pages; i++) {
         void *pa = Pmm_Malloc(1);
         if (!pa) return -1;
-        memset((void*)PHYS_TO_VIRT((uintptr_t)pa), 0, PAGE_SIZE);
+        if (zero)memset((void*)PHYS_TO_VIRT((uintptr_t)pa), 0, PAGE_SIZE);
         uint64_t pte_flags = PTE_PRESENT | PTE_USER;
         if (flags & VM_WRITE) pte_flags |= PTE_WRITABLE;
         if (!(flags & VM_EXEC) && cpu_nx_enabled) pte_flags |= PTE_NO_EXECUTE;
@@ -486,6 +503,25 @@ int vmm_mmap(mm_struct *mm, uintptr_t vaddr, uint64_t length, uint64_t flags) {
         }
         mm->rss++;
     }
+    vma_insert(mm, vma);
+    return 0;
+}
+
+int vmm_mmap(mm_struct *mm, uintptr_t vaddr, uint64_t length, uint64_t flags) {
+    return vmm_mmap_ex(mm, vaddr, length, flags, true);
+}
+
+//只建 VMA 不分配物理页
+int vmm_mmap_vma(mm_struct *mm, uintptr_t vaddr, uint64_t length, uint64_t flags) {
+    if (!mm || !length) return -1;
+    vaddr &= PAGE_MASK;
+    uint64_t pages = (length + PAGE_SIZE - 1) / PAGE_SIZE;
+    for (uint64_t i = 0; i < pages; i++) {
+        uintptr_t *pte = (uintptr_t*)get_pte((uintptr_t)mm->pgd, vaddr + i * PAGE_SIZE, 0, 0);
+        if (pte && pte_is_present(*pte)) return -1;
+    }
+    vm_area_t *vma = vma_create(mm, vaddr, vaddr + pages * PAGE_SIZE, flags);
+    if (!vma) return -1;
     vma_insert(mm, vma);
     return 0;
 }
@@ -534,6 +570,7 @@ int vmm_munmap(mm_struct *mm, uintptr_t vaddr, uint64_t length){
         }
     }
     //拆分/删除覆盖该范围的VMA
+    if(!mm_vma_list_sane(mm))return -1;//链表已损坏, 不再遍历
     vm_area_t *vma, *tmp;
     list_for_each_entry_safe(vma, tmp, &mm->mmap, vm_list) {
         if (vma->vm_end <= start || vma->vm_start >= end)continue;

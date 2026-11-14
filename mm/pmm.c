@@ -223,6 +223,8 @@ void PmmSwitchToHigh(void){
 }
 
 static spinlock_t g_pmm_lock = {0};//全局物理内存锁
+static int g_pmm_bad_free = 0;//诊断: 重复释放计数(只报前几条)
+static int g_pmm_bad_alloc = 0;//诊断: 引用计数残留计数(只报前几条)
 
 void* Pmm_Malloc(int pages) {
     uint64_t flags;
@@ -233,6 +235,13 @@ void* Pmm_Malloc(int pages) {
             OS_MEMORY_DESCRIPTOR* desc = &MemDescAddr[i];
             int index = BitmapAllocBits(&desc->bitmap,PMM_FREE,pages);
             if(index >= 0){
+                //位图说这页空闲, 但引用计数还没归零: 说明它是在仍被引用时被释放掉的
+                if(desc->refs && desc->refs[index] != 0 && g_pmm_bad_alloc < 12){
+                    g_pmm_bad_alloc ++;
+                    printk(PRINTK_ERR"pmm: alloc page with stale refs %p refs=%u",
+                           (void*)(desc->Address + index * PAGE_SIZE),
+                           (unsigned)desc->refs[index]);
+                }
                 if(desc->refs)for(int j = 0;j < pages;j ++)desc->refs[index + j] = 1;
                 r = (void*)(desc->Address + index * PAGE_SIZE);
                 break;
@@ -268,7 +277,15 @@ _Bool Pmm_PhysAllocated(uintptr_t phys) {
     return ok;
 }
 
+//分配pages页并转为内核虚拟地址
+void* Pmm_MallocVirt(int pages) {
+    uintptr_t p = (uintptr_t)Pmm_Malloc(pages);
+    if(!p)return NULL;
+    return (void*)PHYS_TO_VIRT(p);
+}
+
 void Pmm_Free(void* addr,int pages) {
+    if(!addr)return;
     uint64_t flags;
     spin_lock_irqsave(&g_pmm_lock, flags);
     if(pages > 0){
@@ -278,6 +295,16 @@ void Pmm_Free(void* addr,int pages) {
         if(desc){
             for(int i = 0;i < pages;i ++){
                 uint64_t bit = offset + i;
+                //已经是空闲页: 说明这页被释放了两次, 后面一定能重复分配出去
+                if(!BitmapGetBit(&desc->bitmap,(uint32_t)bit)){
+                    if(g_pmm_bad_free < 12){
+                        g_pmm_bad_free ++;
+                        printk(PRINTK_ERR"pmm: free already-free page %p from %p",
+                               (void*)(desc->Address + bit * PAGE_SIZE),
+                               __builtin_return_address(0));
+                    }
+                    continue;
+                }
                 if(!desc->refs || desc->refs[bit] == 0){
                     BitmapSetBits(&desc->bitmap,bit,1,PMM_FREE);//无计数信息则直接释放
                     continue;

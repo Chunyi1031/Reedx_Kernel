@@ -21,6 +21,7 @@
 #include <pipe.h>
 
 #define EXEC_STACK_PAGES  2048     //用户栈大小(8MB)
+#define EXEC_STACK_PREFAULT_PAGES 128  //栈顶
 #define EXEC_MAX_ARGV     128      //最多参数个数
 #define EXEC_MAX_ENVP     128      //最多环境变量个数
 #define EXEC_ARG_MAX      1024     //单个参数/环境变量最大长度
@@ -48,6 +49,21 @@ typedef struct elf_load_info {
 #define INTERP_BASE 0x7f8000000000ULL //动态链接器(ld.so)加载基址
 
 //向新地址空间写数据
+static int exec_fault_page(mm_struct *mm, uintptr_t vaddr){
+    uintptr_t page = vaddr & PAGE_MASK;
+    void *pa = Pmm_Malloc(1);
+    if(!pa)return -1;
+    memset((void*)PHYS_TO_VIRT((uintptr_t)pa), 0, PAGE_SIZE);
+    uint64_t flags = PTE_PRESENT | PTE_USER | PTE_WRITABLE;
+    if(cpu_nx_enabled)flags |= PTE_NO_EXECUTE;
+    if(vmm_map_page((uintptr_t)mm->pgd, page, (uintptr_t)pa, flags) != 0){
+        Pmm_Free(pa, 1);
+        return -1;
+    }
+    mm->rss ++;
+    return 0;
+}
+
 static int exec_write_mem(mm_struct *mm, uintptr_t vaddr, const void *src, uint64_t len){
     while(len){
         uintptr_t page = vaddr & PAGE_MASK;
@@ -55,7 +71,11 @@ static int exec_write_mem(mm_struct *mm, uintptr_t vaddr, const void *src, uint6
         uint64_t chunk = len;
         if(chunk > PAGE_SIZE - off) chunk = PAGE_SIZE - off;
         uintptr_t *pte = (uintptr_t*)get_pte((uintptr_t)mm->pgd, page, 0, 0);
-        if(!pte || !pte_is_present(*pte)) return -1;
+        if(!pte || !pte_is_present(*pte)){
+            if(exec_fault_page(mm, page)) return -1;
+            pte = (uintptr_t*)get_pte((uintptr_t)mm->pgd, page, 0, 0);
+            if(!pte || !pte_is_present(*pte)) return -1;
+        }
         memcpy((void*)PHYS_TO_VIRT(pte_get_paddr(*pte) + off), src, chunk);
         vaddr += chunk;
         src = (const uint8_t*)src + chunk;
@@ -78,7 +98,7 @@ static int elf_load(fs_file_t *f, mm_struct *mm, uint64_t preferred_base, elf_lo
     if(!eh.e_phnum || eh.e_phnum > 64)return -1;
     //读程序头表
     uint64_t ph_size = (uint64_t)eh.e_phnum * sizeof(Elf64_Phdr);
-    void *ph_buf = (void*)PHYS_TO_VIRT(Pmm_Malloc(1));
+    void *ph_buf = Pmm_MallocVirt(1);
     if(!ph_buf) return -1;
     if((FsSeek(f, eh.e_phoff, SEEK_SET) < 0) || (FsRead(f, ph_buf, ph_size) != ph_size)){
         Pmm_Free((void*)VIRT_TO_PHYS((uintptr_t)ph_buf), 1);
@@ -110,12 +130,6 @@ static int elf_load(fs_file_t *f, mm_struct *mm, uint64_t preferred_base, elf_lo
         return -1;
     }
     uint64_t load_base = (eh.e_type == ET_DYN) ? (preferred_base & PAGE_MASK) : base_off;
-    //文件内容中转缓冲
-    void *kbuf = (void*)PHYS_TO_VIRT(Pmm_Malloc(32));
-    if(!kbuf){
-        Pmm_Free((void*)VIRT_TO_PHYS((uintptr_t)ph_buf), 1);
-        return -1;
-    }
     //加载PT_LOAD段
     for(uint64_t i = 0; i < eh.e_phnum; i++){
         Elf64_Phdr *ph = (Elf64_Phdr*)((uint8_t*)ph_buf + i * sizeof(Elf64_Phdr));
@@ -124,7 +138,6 @@ static int elf_load(fs_file_t *f, mm_struct *mm, uint64_t preferred_base, elf_lo
         uint64_t seg_va = load_base + ph->p_vaddr - base_off;
         if(ph->p_memsz < ph->p_filesz || seg_va >= USER_VADDR_MAX || seg_va + ph->p_memsz > USER_VADDR_MAX){
             Pmm_Free((void*)VIRT_TO_PHYS((uintptr_t)ph_buf), 1);
-            Pmm_Free((void*)VIRT_TO_PHYS((uintptr_t)kbuf), 32);
             return -1;
         }
         //权限转换
@@ -135,31 +148,56 @@ static int elf_load(fs_file_t *f, mm_struct *mm, uint64_t preferred_base, elf_lo
         //页对齐映射整段
         uintptr_t map_start = seg_va & PAGE_MASK;
         uint64_t map_end   = (seg_va + ph->p_memsz + PAGE_SIZE - 1) & PAGE_MASK;
-        if(vmm_mmap(mm, map_start, map_end - map_start, prot)){
+        if(vmm_mmap_ex(mm, map_start, map_end - map_start, prot,false)){
             Pmm_Free((void*)VIRT_TO_PHYS((uintptr_t)ph_buf), 1);
-            Pmm_Free((void*)VIRT_TO_PHYS((uintptr_t)kbuf), 32);
             return -1;
         }
-        //拷贝文件内容到新地址空间
+        //定位到段在文件里的起点
         if(FsSeek(f, ph->p_offset, SEEK_SET) < 0){
             Pmm_Free((void*)VIRT_TO_PHYS((uintptr_t)ph_buf), 1);
-            Pmm_Free((void*)VIRT_TO_PHYS((uintptr_t)kbuf), 32);
             return -1;
         }
-        uint64_t copied = 0;
-        while(copied < ph->p_filesz){
-            uint64_t chunk = ph->p_filesz - copied;
-            if(chunk > 32 * PAGE_SIZE)chunk = 32 * PAGE_SIZE;
-            if((FsRead(f, kbuf, chunk) != chunk) || exec_write_mem(mm, seg_va + copied, kbuf, chunk)){
+        uint64_t done = 0;
+        while(done < ph->p_filesz){
+            uintptr_t va   = (uintptr_t)(seg_va + done);
+            uintptr_t page = va & PAGE_MASK;
+            uintptr_t off  = va & (PAGE_SIZE - 1);
+            uint64_t  chunk = (uint64_t)PAGE_SIZE - off;
+            if(chunk > ph->p_filesz - done)chunk = ph->p_filesz - done;
+            uintptr_t *pte = (uintptr_t*)get_pte((uintptr_t)mm->pgd, page, 0, 0);
+            if(!pte || !pte_is_present(*pte)){
                 Pmm_Free((void*)VIRT_TO_PHYS((uintptr_t)ph_buf), 1);
-                Pmm_Free((void*)VIRT_TO_PHYS((uintptr_t)kbuf), 32);
                 return -1;
             }
-            copied += chunk;
+            void *dstp = (void*)PHYS_TO_VIRT(pte_get_paddr(*pte) + off);
+            if(FsRead(f, dstp, chunk) != chunk){
+                Pmm_Free((void*)VIRT_TO_PHYS((uintptr_t)ph_buf), 1);
+                return -1;
+            }
+            done += chunk;
+        }
+        uint64_t zend = (uint64_t)(map_end - (uintptr_t)seg_va);
+        uint64_t zfrom = ph->p_filesz;
+        while(zfrom < zend){
+            uintptr_t va   = (uintptr_t)(seg_va + zfrom);
+            uintptr_t page = va & PAGE_MASK;
+            uintptr_t off  = va & (PAGE_SIZE - 1);
+            uint64_t  chunk = (uint64_t)PAGE_SIZE - off;
+            if(chunk > zend - zfrom)chunk = zend - zfrom;
+            uintptr_t *pte = (uintptr_t*)get_pte((uintptr_t)mm->pgd, page, 0, 0);
+            if(!pte || !pte_is_present(*pte)){
+                Pmm_Free((void*)VIRT_TO_PHYS((uintptr_t)ph_buf), 1);
+                return -1;
+            }
+            memset((void*)PHYS_TO_VIRT(pte_get_paddr(*pte) + off), 0, chunk);
+            zfrom += chunk;
+        }
+        for(uintptr_t va = map_start; va < (uintptr_t)seg_va; va ++){
+            uintptr_t *pte = (uintptr_t*)get_pte((uintptr_t)mm->pgd, va & PAGE_MASK, 0, 0);
+            if(pte && pte_is_present(*pte))((char*)PHYS_TO_VIRT(pte_get_paddr(*pte)))[va & (PAGE_SIZE - 1)] = 0;
         }
     }
     Pmm_Free((void*)VIRT_TO_PHYS((uintptr_t)ph_buf), 1);
-    Pmm_Free((void*)VIRT_TO_PHYS((uintptr_t)kbuf), 32);
     //入口 = 加载基址 + (e_entry - base_off)
     info->entry = load_base + eh.e_entry - base_off;
     if(info->entry >= USER_VADDR_MAX)return -1;
@@ -247,9 +285,17 @@ int do_execve(const char *path, char *const argv[], char *const envp[]){
     uint64_t stack_size = (uint64_t)EXEC_STACK_PAGES * PAGE_SIZE;
     uintptr_t stack_top = stack_base + PAGE_SIZE;
     uintptr_t stack_bottom = stack_top - stack_size;
-    if(vmm_mmap(new_mm, stack_bottom, stack_size, VM_READ | VM_WRITE)){
+    if(vmm_mmap_vma(new_mm, stack_bottom, stack_size, VM_READ | VM_WRITE)){
         vmm_destroy_address_space(new_mm);
         return -1;
+    }
+    for(uint64_t k = 0;k < EXEC_STACK_PREFAULT_PAGES;k ++){
+        uintptr_t va = stack_top - (k + 1) * PAGE_SIZE;
+        if(va < stack_bottom)break;
+        if(exec_fault_page(new_mm, va)){
+            vmm_destroy_address_space(new_mm);
+            return -ENOMEM;
+        }
     }
     //统计参数个数
     int argc = 0;
@@ -367,7 +413,7 @@ long sys_execve(long path, long argv, long envp, long a4, long a5, long a6){
     char kpath[256];
     if(strncpy_from_user(kpath, (void*)path, 256) < 0)return -EFAULT;
     //分配临时页存放参数字符串
-    void *page = (void*)PHYS_TO_VIRT(Pmm_Malloc(EXEC_TMP_PAGES));
+    void *page = Pmm_MallocVirt(EXEC_TMP_PAGES);
     if(!page)return -ENOMEM;
     memset(page, 0, EXEC_TMP_PAGES * PAGE_SIZE);
     char *kargv[EXEC_MAX_ARGV + 1];

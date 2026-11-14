@@ -20,7 +20,7 @@
 void *AnonAlloc(int kind, const anon_ops_t *ops, uint64_t size){
     //分配
     int pages = anon_pages(size);
-    anon_obj_t *o = (anon_obj_t*)PHYS_TO_VIRT(Pmm_Malloc(pages));
+    anon_obj_t *o = (anon_obj_t*)Pmm_MallocVirt(pages);
     if(!o)return NULL;
     //清0并初始化
     memset(o, 0, (uint64_t)pages * PAGE_SIZE);

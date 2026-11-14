@@ -144,7 +144,7 @@ static int sk_dgram_push_anc(ksocket_t *dst, const char *buf, uint32_t len, cons
         return -ENOBUFS;
     }
     if(len > SK_DGRAM_MAXLEN)len = SK_DGRAM_MAXLEN;
-    sk_dgram_t *d = (sk_dgram_t*)PHYS_TO_VIRT(Pmm_Malloc(1));
+    sk_dgram_t *d = (sk_dgram_t*)Pmm_MallocVirt(1);
     if(!d){
         if(anc)sk_anc_free(anc);
         return -ENOMEM;
@@ -720,7 +720,7 @@ typedef struct k_cmsghdr {
 //解析发送端的控制消息,构造辅助数据
 static sk_anc_t *sk_anc_parse(const char *ctl, uint64_t ctllen){
     if(!ctl || ctllen < sizeof(k_cmsghdr_t))return NULL;
-    sk_anc_t *a = (sk_anc_t*)PHYS_TO_VIRT(Pmm_Malloc(1));
+    sk_anc_t *a = (sk_anc_t*)Pmm_MallocVirt(1);
     if(!a)return NULL;
     memset(a, 0, PAGE_SIZE);
     uint64_t off = 0;
@@ -816,7 +816,7 @@ int64_t SockSendMsg(int fd, const char *buf, uint64_t len, const char *ctl, uint
         if(!dst){ if(a)sk_anc_free(a); return -EDESTADDRREQ; }
         uint32_t n = (uint32_t)(len > SK_DGRAM_MAXLEN ? SK_DGRAM_MAXLEN : len);
         if(!a && dst->passcred){
-            a = (sk_anc_t*)PHYS_TO_VIRT(Pmm_Malloc(1));
+            a = (sk_anc_t*)Pmm_MallocVirt(1);
             if(a)memset(a, 0, PAGE_SIZE);
         }
         if(a && dst->passcred){
@@ -833,7 +833,7 @@ int64_t SockSendMsg(int fd, const char *buf, uint64_t len, const char *ctl, uint
     int64_t w = sk_write((anon_obj_t*)s, buf, len);
     if(w < 0){ if(a)sk_anc_free(a); return w; }
     if(!a && s->peer->passcred){
-        a = (sk_anc_t*)PHYS_TO_VIRT(Pmm_Malloc(1));
+        a = (sk_anc_t*)Pmm_MallocVirt(1);
         if(a)memset(a, 0, PAGE_SIZE);
     }
     if(a){

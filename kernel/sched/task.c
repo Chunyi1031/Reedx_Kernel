@@ -121,7 +121,7 @@ void TaskInit(){
     task_list_head.prev = &task_list_head;
     task_list_head.next = &task_list_head;
     //填充内核进程结构体
-    kernel_task = (task_struct*)(uintptr_t)PHYS_TO_VIRT(Pmm_Malloc(TASK_STRUCT_PAGES));
+    kernel_task = (task_struct*)Pmm_MallocVirt(TASK_STRUCT_PAGES);
     if (!kernel_task) SYSTEM_STOP();
     memset(kernel_task, 0, TASK_STRUCT_PAGES * 4096);
     kernel_task->pid = 0;

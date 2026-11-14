@@ -81,8 +81,8 @@ void task_putlog(){
 int InitPrintk(){
 	int text_pages = (PRINTK_TEXT_BUFFER_SIZE + PAGE_SIZE - 1) / PAGE_SIZE;
 	int info_pages = (int)((sizeof(PRINTK_LOG_INFO_t) * PRINTK_COUNT_MAX + PAGE_SIZE - 1) / PAGE_SIZE);
-	PRINTK_text_buffer = (char*)PHYS_TO_VIRT(Pmm_Malloc(text_pages));
-	PRINTK_log_info = (PRINTK_LOG_INFO_t*)PHYS_TO_VIRT(Pmm_Malloc(info_pages));
+	PRINTK_text_buffer = (char*)Pmm_MallocVirt(text_pages);
+	PRINTK_log_info = (PRINTK_LOG_INFO_t*)Pmm_MallocVirt(info_pages);
 	if(!PRINTK_text_buffer || !PRINTK_log_info)return 1;
 	memset(PRINTK_text_buffer, 0, PRINTK_TEXT_BUFFER_SIZE);
 	memset(PRINTK_log_info, 0, sizeof(PRINTK_LOG_INFO_t) * PRINTK_COUNT_MAX);

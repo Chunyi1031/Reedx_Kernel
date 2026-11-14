@@ -287,7 +287,7 @@ long SignalDoSigaction(long signum, long act, long oldact, long sigsetsize){
 	k_sigaction_t *tbl = (k_sigaction_t*)current_task->sigacts;
 	if(act && !tbl){
 		//惰性分配动作表(1页, 可容纳MAX_SIG项)
-		tbl = (k_sigaction_t*)PHYS_TO_VIRT(Pmm_Malloc(1));
+		tbl = (k_sigaction_t*)Pmm_MallocVirt(1);
 		if(!tbl)return -ENOMEM;
 		memset(tbl, 0, 4096);
 		current_task->sigacts = tbl;
@@ -355,7 +355,7 @@ void SignalForkCopy(task_struct *child, task_struct *parent){
 	child->sigacts = NULL;
 	child->sigpending = 0;
 	if(parent && parent->sigacts){
-		void *p = (void*)PHYS_TO_VIRT(Pmm_Malloc(1));
+		void *p = Pmm_MallocVirt(1);
 		if(p){
 			memcpy(p, parent->sigacts, 4096);
 			child->sigacts = p;

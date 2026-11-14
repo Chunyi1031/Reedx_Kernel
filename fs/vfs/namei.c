@@ -105,6 +105,9 @@ static int walk(const char *path, const struct path *root, const struct path *ro
                 return -ENOTDIR;
             }
             cur->d_inode->i_op->lookup(cur->d_inode, next, 0);
+        }else if(!next->d_inode){
+            if(cur->d_inode->i_op && cur->d_inode->i_op->lookup)
+                cur->d_inode->i_op->lookup(cur->d_inode, next, 0);
         }
         if(!next->d_inode){ dput(next); dput(cur); return -ENOENT; }
         //符号链接,读出目标拼上剩余路径,从链接所在目录重新解析

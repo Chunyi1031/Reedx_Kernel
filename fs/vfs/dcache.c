@@ -217,6 +217,7 @@ static void dc_shrink(void){
             //挂载点与"有子目录"的 dentry 先留着
             if(d->d_mounted)continue;
             if(d->d_subdirs.next != &d->d_subdirs)continue;
+            if(d->d_alias.next)continue;
             victim = d;
             break;
         }
@@ -251,7 +252,7 @@ void dput(struct dentry *dentry){
     }
     dentry->d_count --;
     int last = (dentry->d_count == 0);
-    if(last && !dentry->d_mounted)l_add_tail(&dentry->d_lru, &g_d_lru);
+    if(last && !dentry->d_mounted && !dentry->d_alias.next)l_add_tail(&dentry->d_lru, &g_d_lru);
     spin_unlock_irqrestore(&g_dc_lock, flags);
     if(last)dc_shrink();
 }

@@ -236,8 +236,7 @@ void interrupt_PF(exc_frame_t *f){
 	if ((error_code & PF_ERR_PRESENT) && (error_code & PF_ERR_WRITE)) {
 		if (current_task && current_task->mm && fault_addr < USER_VADDR_MAX) {
 			vm_area_t *vma = find_vma(current_task->mm, fault_addr);
-			if (vma && (vma->vm_flags & VM_WRITE) &&
-			    do_wp_page(current_task->mm, fault_addr) == 0) return;
+			if (vma && (vma->vm_flags & VM_WRITE) && do_wp_page(current_task->mm, fault_addr) == 0)return;
 		}
 	}
 pf_error:
@@ -262,6 +261,13 @@ pf_error:
 volatile uintptr_t gp_recover_ip = 0;
 volatile uint64_t gp_probe_active = 0;
 
+//读MSR
+static inline uint64_t read_msr_at(uint32_t msr){
+	uint32_t lo, hi;
+	__asm__ volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(msr));
+	return ((uint64_t)hi << 32) | lo;
+}
+
 void interrupt_GP(exc_frame_t *f){
 	uint64_t error_code = f->errcode;
 	uintptr_t rip       = (uintptr_t)f->rip;
@@ -272,7 +278,16 @@ void interrupt_GP(exc_frame_t *f){
 	}
 	//用户态#GP
 	if((cs & 3) == 3){
-		early_printk("%s [USER] pid=%d ec=%p RIP=%p\n",exception_names[INT_GATE_GP],current_task?(int)current_task->pid:-1,error_code,rip);
+		early_printk("%s [USER] pid=%d ec=%p RIP=%p RSP=%p RAX=%p RBX=%p RCX=%p RDX=%p\n",
+		             exception_names[INT_GATE_GP], current_task?(int)current_task->pid:-1,
+		             (void*)error_code, (void*)rip, (void*)f->rsp, (void*)f->rax, (void*)f->rbx,
+		             (void*)f->rcx, (void*)f->rdx);
+		early_printk("  RSI=%p RDI=%p RBP=%p R8=%p R9=%p R10=%p R11=%p\n",
+		             (void*)f->rsi, (void*)f->rdi, (void*)f->rbp, (void*)f->r8, (void*)f->r9,
+		             (void*)f->r10, (void*)f->r11);
+		early_printk("  R12=%p R13=%p R14=%p R15=%p FS_BASE=%p GS_BASE=%p\n",
+		             (void*)f->r12, (void*)f->r13, (void*)f->r14, (void*)f->r15,
+		             (void*)read_msr_at(0xC0000100), (void*)read_msr_at(0xC0000101));
 		user_exception_exit(SIGSEGV);
 	}
 	printk(PRINTK_EMERG":( #GP");

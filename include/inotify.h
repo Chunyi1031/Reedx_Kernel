@@ -35,9 +35,9 @@
 #define IN_ONESHOT       0x80000000 //仅报告一次事件后移除监控项（添加监控时的标志）
 #define IN_ALL_EVENTS    0x00000FFF //所有事件掩码的合集
 
-#define INOTIFY_WATCH_MAX 16//单个实例最多监视路径个数
+#define INOTIFY_WATCH_MAX 128//单个实例最多监视路径个数
 #define INOTIFY_NAME_MAX  32//事件名最大长度
-#define INOTIFY_EVENT_MAX 64//事件队列深度
+#define INOTIFY_EVENT_MAX 256//事件队列深度
 
 //用户可见的事件头
 typedef struct kinotify_event {

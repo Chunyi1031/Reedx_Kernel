@@ -40,8 +40,8 @@ pid_t do_fork_ex(uintptr_t child_stack, uint64_t tls){
 	mm_struct *child_mm = vmm_clone_address_space(parent->mm);
 	if (!child_mm) return -1;
 	//分配子task_struct与内核栈
-	task_struct *child = (task_struct*)(uintptr_t)PHYS_TO_VIRT(Pmm_Malloc(TASK_STRUCT_PAGES));
-	void *stack = (void*)(uintptr_t)PHYS_TO_VIRT(Pmm_Malloc(TASK_KERNEL_STACK_PAGES));
+	task_struct *child = (task_struct*)Pmm_MallocVirt(TASK_STRUCT_PAGES);
+	void *stack = Pmm_MallocVirt(TASK_KERNEL_STACK_PAGES);
 	if (!child || !stack) {
 		if (child) Pmm_Free((void*)VIRT_TO_PHYS((uintptr_t)child), TASK_STRUCT_PAGES);
 		if (stack) Pmm_Free((void*)VIRT_TO_PHYS((uintptr_t)stack), TASK_KERNEL_STACK_PAGES);
