@@ -97,6 +97,7 @@ struct super_operations {
     int           (*write_inode)(struct inode *inode, int wait);//把inode元数据写回磁盘
     void          (*dirty_inode)(struct inode *inode);//元数据刚变脏时被调用
     void          (*evict_inode)(struct inode *inode);//i_nlink==0 且最后一个引用消失时调用: 在这里释放数据块
+    int           (*can_evict_inode)(struct inode *inode);
     int           (*sync_fs)(struct super_block *sb, int wait);//卸载前把所有脏数据刷回磁盘
     int           (*statfs)(struct super_block *sb, void *kstatfs);// statfs(2) 用: 填总容量/剩余空间/总 inode 数
 };

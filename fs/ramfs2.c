@@ -314,8 +314,16 @@ static void ramfs_evict_inode(struct inode *inode){
     }
 }
 
+static int ramfs_can_evict_inode(struct inode *inode){
+    ramfs_inode_info_t *ri = RAMFS_INFO(inode);
+    if(!ri)return 1;
+    if(ri->children.next && ri->children.next != &ri->children)return 0;
+    return 1;
+}
+
 static const struct super_operations g_ramfs_sop = {
     .evict_inode = ramfs_evict_inode,
+    .can_evict_inode = ramfs_can_evict_inode,
 };
 
 //==================== 挂载 ====================

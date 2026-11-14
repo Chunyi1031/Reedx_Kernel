@@ -696,8 +696,7 @@ static long sys_statfs(long path, long buf, long a3, long a4, long a5, long a6){
  */
 static long sys_fstatfs(long fd, long buf, long a3, long a4, long a5, long a6){
     (void)a3; (void)a4; (void)a5; (void)a6;
-    if(!current_task || fd < 0 || fd >= MAX_FD || !current_task->files[fd].used)
-        return -EBADF;
+    if(!current_task || fd < 0 || fd >= MAX_FD || !current_task->files[fd].used)return -EBADF;
     if(!buf)return -EFAULT;
     struct inode *inode = current_task->files[fd].inode;
     kstatfs_t st;
@@ -1502,6 +1501,7 @@ static long sys_getsid(long pid, long a2, long a3, long a4, long a5, long a6){
 
 //把内核缓冲区里的数据写入已打开的描述符(管道或文件/设备),返回写入字节数
 static long fd_write_kbuf(long fd, const char *kbuf, long len){
+	if(current_task->files[fd].anon)return (long)AnonWrite(current_task->files[fd].anon,kbuf,len);
 	if(current_task->files[fd].pipe){
 		long pw = pipeWrite((struct pipe*)current_task->files[fd].pipe, kbuf, (uint64_t)len);
 		if(pw == -EPIPE)SignalSend(current_task, SIGPIPE, SI_KERNEL, 0, 0);
@@ -1529,7 +1529,7 @@ static long sys_writev(long fd, long iov, long iovcnt, long a4, long a5, long a6
 	if(!tty_out){
 		if(!current_task)return -EBADF;
 		if(fd < 0 || fd >= MAX_FD || !current_task->files[fd].used)return -EBADF;
-		if((current_task->files[fd].flags & O_ACCMODE) == O_RDONLY)return -EBADF;
+		if(current_task->files[fd].inode && (current_task->files[fd].inode->i_mode & S_IFMT) == S_IFREG && (current_task->files[fd].flags & O_ACCMODE) == O_RDONLY)return -EBADF;
 	}
 	while(base_idx < iovcnt){
 		long n = iovcnt - base_idx;

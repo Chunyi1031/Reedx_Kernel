@@ -112,6 +112,19 @@ static void icache_shrink(void){
                 spin_unlock_irqrestore(&g_icache_lock, flags);
                 continue;
             }
+            if(cand->i_nlink != 0){
+                l_del(&cand->i_lru);
+                l_add_tail(&cand->i_lru, &g_ino_lru);
+                spin_unlock_irqrestore(&g_icache_lock, flags);
+                continue;
+            }
+            if(cand->i_sb && cand->i_sb->s_op && cand->i_sb->s_op->can_evict_inode &&
+               !cand->i_sb->s_op->can_evict_inode(cand)){
+                l_del(&cand->i_lru);
+                l_add_tail(&cand->i_lru, &g_ino_lru);
+                spin_unlock_irqrestore(&g_icache_lock, flags);
+                continue;
+            }
             victim = cand;
             l_del(&victim->i_lru);
             l_del(&victim->i_hash);
@@ -190,6 +203,7 @@ void Iput(struct inode *inode){
     //文件已被删除
     if(last && inode->i_nlink == 0){
         struct super_block *sb = inode->i_sb;
+        if(sb && sb->s_op && sb->s_op->can_evict_inode && !sb->s_op->can_evict_inode(inode))return;
         if(sb && sb->s_op && sb->s_op->evict_inode)sb->s_op->evict_inode(inode);
         spin_lock_irqsave(&g_icache_lock, flags);
         if(inode->i_lru.next)l_del(&inode->i_lru);

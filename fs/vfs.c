@@ -286,7 +286,7 @@ done:
     return r;
 }
 
-//在目录 dentry 下打开(openat 用)
+//在目录dentry下打开
 int FsOpenAt(struct dentry *dir, const char *name, int flags, fs_file_t *out){
     if(!out || !dir || !name || !*name)return -EINVAL;
     if((flags & O_TMPFILE) == O_TMPFILE)return -EOPNOTSUPP;
