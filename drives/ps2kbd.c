@@ -319,6 +319,20 @@ int Kbd_Available(void){
 	return n;
 }
 
+void Kbd_Push(const char *buf, int n){
+	uint64_t flags;
+	if(!buf || n <= 0)return;
+	spin_lock_irqsave(&g_kbd_lock, flags);
+	for(int i = 0; i < n; i++){
+		if(key_count >= KEYBOARD_BUFFER_SIZE)break;
+		KeyboardRingBuffer[buffer_head] = buf[i];
+		buffer_head = (buffer_head + 1) % KEYBOARD_BUFFER_SIZE;
+		key_count++;
+	}
+	spin_unlock_irqrestore(&g_kbd_lock, flags);
+	PollWakeAll();
+}
+
 //队列中是否已经攒够一整行
 _Bool Kbd_HasLine(void){
 	_Bool found = false;

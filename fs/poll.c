@@ -14,6 +14,8 @@
 #include <irq.h>
 #include <signals.h>
 #include <drives/tty.h>
+#include <drives/cdev.h>
+#include <syscalls.h>
 
 static wait_queue_head_t g_poll_wq = {&g_poll_wq, &g_poll_wq};//等待队列
 static volatile uint64_t g_poll_seq = 0;//唤醒序号
@@ -27,7 +29,17 @@ void PollWakeAll(void){
 //fd是否为控制台
 static _Bool poll_fd_is_console(long fd, fs_file_t *f){
     if(fd < 3 && !f->used)return true;
-    return f->used && !f->inode && !f->pipe && !f->anon;
+    if(!f->used)return false;
+    if(f->pipe || f->anon)return false;
+    if(f->inode){
+        if((f->inode->i_mode & S_IFMT) != S_IFCHR)return false;
+        uint32_t maj = MAJOR((uint32_t)f->inode->i_rdev);
+        uint32_t min = MINOR((uint32_t)f->inode->i_rdev);
+        if(maj == 4)return true;
+        if(maj == 5 && (min == 0 || min == 1))return true;
+        return false;
+    }
+    return true;
 }
 
 //控制台就绪位

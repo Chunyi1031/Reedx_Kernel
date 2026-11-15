@@ -141,6 +141,7 @@ static int64_t kmsg_write(struct file *f, const char *buf, uint64_t len, uint64_
     tmp[len] = 0;
     char *msg = tmp;
     int level = PRINTK_LVL_INFO;//没有级别前缀时按INFO处理
+    int packed = ((int)PRINTK_FAC_KERNEL << 3) | PRINTK_LVL_INFO;
     //解析 <PRI>前缀,PRI = facility * 8 + level
     if(msg[0] == '<'){
         int pri = 0;
@@ -148,14 +149,15 @@ static int64_t kmsg_write(struct file *f, const char *buf, uint64_t len, uint64_
         while(*p >= '0' && *p <= '9' && pri <= 255)pri = pri * 10 + (*p ++ - '0');
         if(*p == '>' && p != msg + 1){
             level = pri & 7;
+            int fac = (pri >> 3) & 0xFF;
+            packed = ((fac == 0 ? (int)PRINTK_FAC_KERNEL : (int)PRINTK_FAC_OTHER) << 3) | level;
             msg = p + 1;
         }
     }
     //去掉行尾换行,上屏时统一补一个
     int n = (int)strlen(msg);
     while(n > 0 && (msg[n - 1] == '\n' || msg[n - 1] == '\r'))msg[-- n] = 0;
-    level = (level & 0x7);
-    if(n > 0)printk_log(level, msg);
+    if(n > 0)printk_log(packed, msg);
     if(pos)*pos += len;
     return (int64_t)len;
 }
@@ -221,6 +223,7 @@ void DevicesInit(void){
     RegisterChrdev(1, 3, 1, "null",  &g_null_fops);
     RegisterChrdev(1, 5, 1, "zero",  &g_zero_fops);
     RegisterChrdev(5, 0, 2, "tty",   &g_console_fops);//(5,0) tty 与 (5,1) console
+    RegisterChrdev(4, 0, 2, "tty",  &g_console_fops);//(4,0) tty0 与 (4,1) tty1
     RegisterChrdev(4, 64, 1, "ttyS0", &g_serial_fops);
     RegisterChrdev(1, 11, 1, "kmsg", &g_kmsg_fops);
     RegisterChrdev(1, 8, 1, "random", &g_rand_fops);

@@ -39,6 +39,27 @@ void print_ok(void);
 #define PRINTK_LVL_DEBUG    7
 #define PRINTK_LVL_NONE     0xFF  //无等级：print_to_console中直接原样输出
 
+//printk的设施号
+#define PRINTK_FAC_KERNEL  		0x00  //内核
+#define PRINTK_FAC_USER    		0x01  //用户态程序
+#define PRINTK_FAC_DRIVER  		0x02  //驱动程序
+#define PRINTK_FAC_NET    		0x03  //网络子系统
+#define PRINTK_FAC_FS     		0x04  //文件系统
+#define PRINTK_FAC_MM     		0x05  //内存管理
+#define PRINTK_FAC_SCHED  		0x06  //调度器
+#define PRINTK_FAC_IPC    		0x07  //进程间通信
+#define PRINTK_FAC_SYSCALL 		0x08  //系统调用
+#define PRINTK_FAC_SECURITY 	0x09  //安全子系统
+#define PRINTK_FAC_POWER  		0x0A  //电源管理
+#define PRINTK_FAC_ACPI   		0x0B  //ACPI
+#define PRINTK_FAC_PCI    		0x0C  //PCI总线
+#define PRINTK_FAC_USB    		0x0D  //USB子系统
+#define PRINTK_FAC_GRAPHICS 	0x0E  //图形子系统
+#define PRINTK_FAC_AUDIO  		0x0F  //音频子系统
+#define PRINTK_FAC_INPUT  		0x10  //输入子系统
+#define PRINTK_FAC_VIRT   		0x11  //虚拟化
+#define PRINTK_FAC_OTHER  		0xFF  //其他
+
 /* —— 日志条目元数据 —— */
 //原理：每条printk调用生成一条PRINTK_LOG_INFO，记录级别、时间戳和文本缓冲区偏移，
 //      print_to_console()遍历此数组将文本格式化输出
@@ -47,6 +68,7 @@ typedef struct PRINTK_LOG_INFO {
 	rtc_time_t time;    //记录时刻
 	int        start;   //在PRINTK_text_buffer中的字节偏移
 	int        length;  //消息长度（不含 '\0'）
+	uint8_t    fac;		//设施号
 } PRINTK_LOG_INFO_t;
 
 extern char*              PRINTK_text_buffer;

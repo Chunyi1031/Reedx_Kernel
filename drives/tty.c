@@ -26,6 +26,7 @@ ConsoleStyle CurrentConsoleStyle = {COLOR_WHITE,COLOR_BLACK};
 #define ANSI_CSI     2      //已收到CSI(ESC [)，正在解析控制序列参数
 #define ANSI_OSC     3      //已收到OSC(ESC ])，正在解析操作系统命令序列
 #define ANSI_CHARSET 4      //已收到字符集选择序列，等待字符集标识符
+#define ANSI_DECSTR  5      //已收到ESC !，等待p
 
 #define ANSI_PARAM_MAX 8    //ANSI转义序列参数的最大数量
 
@@ -34,6 +35,7 @@ static int      g_ansi_np = 0;//已收集参数个数
 static int      g_ansi_p[ANSI_PARAM_MAX];
 static int      g_ansi_acc = -1;//正在拼的数字
 static _Bool    g_ansi_priv = false;//CSI带'?'前缀
+static _Bool    g_ansi_bang = false;//CSI带'!'中间字节
 static uint32_t g_ansi_fg = 0;//0=未设置, 用调用者给的颜色
 static uint32_t g_ansi_bg = 0;//0=未设置, 用当前控制台背景
 static _Bool    g_ansi_bold = false;
@@ -241,6 +243,7 @@ static void ansi_param_begin(void){
     g_ansi_np = 0;
     g_ansi_acc = -1;
     g_ansi_priv = false;
+    g_ansi_bang = false;
 }
 static void ansi_param_push(void){
     int v = (g_ansi_acc < 0) ? 0 : g_ansi_acc;
@@ -259,6 +262,13 @@ static void ansi_param_flush(void){
 
 //CSI 序列收尾: 按最终字节执行动作
 static void ansi_csi_dispatch(char final){
+    if(g_ansi_bang && final == 'p'){
+        g_ansi_bang = false;
+        TTY_Clear();
+        ansi_cursor_set(0,0);
+        return;
+    }
+    g_ansi_bang = false;
     if(g_ansi_priv){
         if(final == 'h' || final == 'l'){
             for(int i = 0; i < g_ansi_np; i++){
@@ -368,6 +378,7 @@ static _Bool ansi_feed(char c){
         if(c == '['){ g_ansi_state = ANSI_CSI; ansi_param_begin(); return true; }
         if(c == ']'){ g_ansi_state = ANSI_OSC; return true; }//OSC: 吞到 BEL 或 ST
         if(c == '(' || c == ')' || c == '*' || c == '+'){ g_ansi_state = ANSI_CHARSET; return true; }
+        if(c == '!'){ g_ansi_state = ANSI_DECSTR; return true; }//DECSTR软复位
         if(c == '7'){ g_ansi_save_col = TTY_PrintCol; g_ansi_save_row = TTY_PrintRow; g_ansi_saved = true; g_ansi_state = ANSI_IDLE; return true; }
         if(c == '8'){ if(g_ansi_saved)ansi_cursor_set(g_ansi_save_col,g_ansi_save_row); g_ansi_state = ANSI_IDLE; return true; }
         if(c == 'c'){ TTY_Clear(); ansi_cursor_set(0,0); g_ansi_state = ANSI_IDLE; return true; }
@@ -381,6 +392,7 @@ static _Bool ansi_feed(char c){
         }
         if(c == ';'){ ansi_param_push(); return true; }
         if(c == '?'){ g_ansi_priv = true; return true; }
+        if(c == '!'){ g_ansi_bang = true; return true; }//CSI ! p = DECSTR软复位
         if(c == ' ' || c == '>' || c == '<' || c == '=')return true;//中间字节, 忽略
         if(c >= 0x40 && c <= 0x7E){ ansi_param_flush(); ansi_csi_dispatch(c); g_ansi_state = ANSI_IDLE; return true; }
         g_ansi_state = ANSI_IDLE;//非法序列: 放弃解析
@@ -391,6 +403,13 @@ static _Bool ansi_feed(char c){
         return true;
     case ANSI_CHARSET:
         g_ansi_state = ANSI_IDLE;//吞掉字符集设计符
+        return true;
+    case ANSI_DECSTR:
+        g_ansi_state = ANSI_IDLE;
+        if(c == 'p'){
+            TTY_Clear();
+            ansi_cursor_set(0,0);
+        }
         return true;
     }
     g_ansi_state = ANSI_IDLE;
@@ -481,7 +500,34 @@ static void tty_put_char(const char c,uint32_t color){
     TTY_PrintCol ++;//记录打印位置
 }
 
+static char g_dsr_seq[4];
+static int  g_dsr_len = 0;
+
+static void tty_dsr_feed(uint8_t c){
+    if(g_dsr_len == 0){
+        if(c == 0x1B){ g_dsr_seq[0] = (char)c; g_dsr_len = 1; }
+        return;
+    }
+    if(g_dsr_len == 1 && c == '['){
+        g_dsr_seq[1] = (char)c;
+        g_dsr_len = 2;
+        return;
+    }
+    if(g_dsr_len == 2 && c == '6'){
+        g_dsr_seq[2] = (char)c;
+        g_dsr_len = 3;
+        return; 
+    }
+    if(g_dsr_len == 3 && c == 'n'){
+        g_dsr_len = 0;
+        Kbd_Push("\033[1;1R", 6);
+        return;
+    }
+    g_dsr_len = 0;
+}
+
 void TTY_PrintChar(const char c,uint32_t color){
+    tty_dsr_feed((uint8_t)c);//检测ESC[6n并代终端应答
     SerialWriteChar(SERIAL_COM1,c);
     if(!TTY_ScreenEnabled)return;
     tty_cursor_erase();//光标马上要挪了, 先擦掉

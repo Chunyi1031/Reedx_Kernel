@@ -10,6 +10,7 @@
  */
 #include <vfs.h>
 #include <fs.h>
+#include <print.h>
 #include <drives/cdev.h>
 
 #define DEVFS_MAX_NODES 32//最多记多少个节点
@@ -32,6 +33,13 @@ static const struct {
     uint32_t    dev;
 } g_devfs_predef[] = {
     { "console", S_IFCHR | 0600, MKDEV(5, 1) },
+    { "tty0",    S_IFCHR | 0620, MKDEV(4, 0) },
+    { "tty1",    S_IFCHR | 0620, MKDEV(4, 1) },
+    { "tty2",    S_IFCHR | 0620, MKDEV(4, 2) },
+    { "tty3",    S_IFCHR | 0620, MKDEV(4, 3) },
+    { "tty4",    S_IFCHR | 0620, MKDEV(4, 4) },
+    { "tty5",    S_IFCHR | 0620, MKDEV(4, 5) },
+    { "tty6",    S_IFCHR | 0620, MKDEV(4, 6) },
     { "tty",     S_IFCHR | 0666, MKDEV(5, 0) },
     { "null",    S_IFCHR | 0666, MKDEV(1, 3) },
     { "zero",    S_IFCHR | 0666, MKDEV(1, 5) },

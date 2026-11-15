@@ -11,10 +11,10 @@
 
 #include <klib.h>
 
-#define CDEV_MAJOR_SHIFT 20
-#define MKDEV(ma, mi)  (((uint32_t)(ma) << CDEV_MAJOR_SHIFT) | ((uint32_t)(mi) & 0xFFFFFu))
-#define MAJOR(dev)     ((uint32_t)(dev) >> CDEV_MAJOR_SHIFT)
-#define MINOR(dev)     ((uint32_t)(dev) & 0xFFFFFu)
+#define CDEV_MAJOR_SHIFT 8
+#define MKDEV(ma, mi)  ((uint32_t)((((uint32_t)(ma) & 0xFFFu) << 8) | ((uint32_t)(mi) & 0xFFu) | (((uint32_t)(mi) & ~0xFFu) << 12)))
+#define MAJOR(dev)     ((uint32_t)(((uint32_t)(dev) >> 8) & 0xFFFu))
+#define MINOR(dev)     ((uint32_t)(((uint32_t)(dev) & 0xFFu) | (((uint32_t)(dev) >> 12) & 0xFFF00u)))
 
 struct file_operations;
 

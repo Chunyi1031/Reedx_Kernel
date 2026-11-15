@@ -12,6 +12,7 @@
 #include <syscalls.h>
 #include <klib.h>
 #include <print.h>
+#include <serial.h>
 #include <spinlock.h>
 #include <irq.h>
 #include <mm/pmm.h>
@@ -354,6 +355,7 @@ void SignalForkCopy(task_struct *child, task_struct *parent){
 	if(!child)return;
 	child->sigacts = NULL;
 	child->sigpending = 0;
+	child->sigmask = parent ? parent->sigmask : 0;
 	if(parent && parent->sigacts){
 		void *p = Pmm_MallocVirt(1);
 		if(p){
@@ -365,7 +367,9 @@ void SignalForkCopy(task_struct *child, task_struct *parent){
 
 //exec: 处理函数复位为默认(SIG_IGN保留), 待投递信号保留
 void SignalExecReset(task_struct *t){
-	if(!t || !t->sigacts)return;
+	if(!t)return;
+	t->sigpending &= ~(1ULL << 1);
+	if(!t->sigacts)return;
 	k_sigaction_t *tbl = (k_sigaction_t*)t->sigacts;
 	for(int i = 0; i < MAX_SIG; i++){
 		if(tbl[i].handler != SIG_IGN){

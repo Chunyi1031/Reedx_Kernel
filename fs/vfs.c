@@ -10,6 +10,7 @@
 #include <task.h>
 #include <rtc.h>
 #include <print.h>
+#include <serial.h>
 #include <mm/pagecache.h>
 #include <drives/bcache.h>
 #include <drives/cdev.h>
@@ -187,7 +188,7 @@ static int open_check(struct inode *ino, int flags){
     return 0;
 }
 
-//把 dentry 变成打开文件描述; 成功时接管 d 的引用
+//把dentry变成打开文件描述
 static int file_bind(fs_file_t *out, struct dentry *d, struct vfsmount *mnt, int flags){
     struct inode *ino = d->d_inode;
     //打开方式决定要读权限还是写权限

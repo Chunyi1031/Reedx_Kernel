@@ -616,12 +616,14 @@ int vmm_mprotect(mm_struct *mm, uintptr_t vaddr, uint64_t length, uint64_t prot)
     for (uint64_t i = 0; i < pages; i++) {
         uintptr_t va = start + i * PAGE_SIZE;
         uint64_t *pte = (uint64_t*)get_pte((uintptr_t)mm->pgd, va, 0, 0);
-        if (!pte || !pte_is_present(*pte)) return -1;
+        if (!pte || !pte_is_present(*pte)) continue;//尚未映射的页只更新VMA权限
         uintptr_t paddr = pte_get_paddr(*pte);
+        uint64_t keep = *pte & (PTE_COW | PTE_GLOBAL);
         uint64_t pte_flags = PTE_PRESENT | PTE_USER;
         if (prot & VM_WRITE) pte_flags |= PTE_WRITABLE;
         if (!(prot & VM_EXEC) && cpu_nx_enabled) pte_flags |= PTE_NO_EXECUTE;
-        *pte = paddr | pte_flags;
+        if ((keep & PTE_COW) && (prot & VM_WRITE)) pte_flags &= ~PTE_WRITABLE;
+        *pte = paddr | pte_flags | keep;
         __asm__ volatile("invlpg (%0)" : : "r"(va) : "memory");
     }
     //拆分/更新VMA

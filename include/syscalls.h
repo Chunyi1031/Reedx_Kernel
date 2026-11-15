@@ -119,6 +119,7 @@
 #define SYS_FSTATFS                 138
 #define SYS_SCHED_GET_PRIORITY_MAX  146
 #define SYS_SCHED_GET_PRIORITY_MIN  147
+#define SYS_VHANGUP                 153
 #define SYS_PRCTL                   157
 #define SYS_ARCH_PRCTL              158
 #define SYS_SETRLIMIT               160
@@ -190,6 +191,7 @@
 #define SYS_RENAMEAT2               316
 #define SYS_GETRANDOM               318
 #define SYS_MEMFD_CREATE            319
+#define SYS_EXECVEAT                322
 #define SYS_MEMBARRIER              324
 #define SYS_STATX                   332
 #define SYS_PIDFD_SEND_SIGNAL       424
@@ -321,6 +323,7 @@
 
 #define WNOHANG             1 //waitpid选项
 #define WEXITED             4 //waitid:等待子进程退出
+#define WNOWAIT             0x01000000 //waitid:只返回信息,不回收僵尸
 
 //waitid的idtype
 #define P_ALL               0
@@ -546,6 +549,7 @@ long sys_waitpid(long pid, long wstatus, long options, long a4, long a5, long a6
  * @return 成功不返回,失败返回-errno
  */
 long sys_execve(long path, long argv, long envp, long a4, long a5, long a6);
+long sys_execveat(long dirfd, long path, long argv, long envp, long flags, long a6);
 
 /**
  * @brief 系统调用

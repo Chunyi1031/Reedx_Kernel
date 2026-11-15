@@ -20,6 +20,7 @@
 //clone(2)标志位
 #define CLONE_SETTLS 0x00080000
 #define CLONE_VFORK  0x00004000
+#define CLONE_PIDFD  0x00001000
 
 __attribute__((naked))
 void fork_trampoline(void){
@@ -141,9 +142,30 @@ long sys_vfork(long a, long b, long c, long a4, long a5, long a6){
 
 //clone(2)
 long sys_clone(long flags, long child_stack, long ptid, long ctid, long tls, long a6){
-	(void)ptid; (void)ctid; (void)a6;
+	(void)ctid; (void)a6;
 	if(!current_task || !current_task->mm)return -ENOSYS;
 	uint64_t newtls = (flags & CLONE_SETTLS) ? (uint64_t)tls : 0;
 	pid_t pid = do_fork_ex((uintptr_t)child_stack, newtls);
-	return pid < 0 ? -EAGAIN : (long)pid;
+	if(pid < 0)return -EAGAIN;
+	if(flags & CLONE_PIDFD){
+		int pfd = AnonPidFdOpen((long)pid, 0);
+		if(pfd < 0)return -EAGAIN;
+		int32_t v = (int32_t)pfd;
+		if(copy_to_user((void*)ptid, &v, sizeof(v))){
+			//写不进去就把这个fd收回
+			fs_file_t *ff = &current_task->files[pfd];
+			if(ff->anon)AnonPut(ff->anon);
+			ff->anon    = NULL;
+			ff->pipe    = NULL;
+			ff->inode   = NULL;
+			ff->dentry  = NULL;
+			ff->mnt     = NULL;
+			ff->f       = NULL;
+			ff->flags   = 0;
+			ff->tty_mark = false;
+			ff->used    = false;
+			return -EFAULT;
+		}
+	}
+	return (long)pid;
 }

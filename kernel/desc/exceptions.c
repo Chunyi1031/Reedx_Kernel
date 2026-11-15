@@ -202,10 +202,42 @@ static int do_wp_page(mm_struct *mm, uintptr_t fault_addr){
 	return 0;
 }
 
+static int do_wp_fix(mm_struct *mm, uintptr_t fault_addr){
+	if(!mm || !mm->pgd)return -1;
+	uintptr_t vaddr = fault_addr & PAGE_MASK;
+	uint64_t *table = (uint64_t*)PHYS_TO_VIRT((uintptr_t)mm->pgd);
+	for(int level = 0; level < 3; level ++){
+		int index = (int)((vaddr >> (39 - level * 9)) & 0x1FF);
+		uint64_t entry = table[index];
+		if(!(entry & PTE_PRESENT) || (entry & PTE_HUGE))return -1;
+		table = (uint64_t*)PHYS_TO_VIRT(pte_get_paddr(entry));
+	}
+	uint64_t *pte = &table[PT_INDEX(vaddr)];
+	uint64_t entry = *pte;
+	if(!(entry & PTE_PRESENT))return -1;
+	if(entry & PTE_WRITABLE)return 1;
+	*pte = (entry & ~PTE_COW) | PTE_WRITABLE;
+	__asm__ volatile("invlpg (%0)" : : "r"(vaddr) : "memory");
+	return 0;
+}
+
 void interrupt_PF(exc_frame_t *f){
 	uint64_t fault_addr = read_cr2();
 	uint64_t error_code = f->errcode;
 	uintptr_t rip       = (uintptr_t)f->rip;
+	if((error_code & PF_ERR_PRESENT) && !(error_code & PF_ERR_RSVD) && current_task && current_task->mm){
+		uintptr_t *pp = (uintptr_t*)get_pte((uintptr_t)current_task->mm->pgd, fault_addr & PAGE_MASK, 0, 0);
+		if(!pp || !((*pp) & PTE_PRESENT)){
+			static int dbg_pid = -1;
+			static uintptr_t dbg_va = 0;
+			if(dbg_pid != (int)current_task->pid || dbg_va != (fault_addr & PAGE_MASK)){
+				dbg_pid = (int)current_task->pid;
+				dbg_va  = fault_addr & PAGE_MASK;
+				set_cr3(get_cr3());
+				return;
+			}
+		}
+	}
 	if ((error_code & PF_ERR_USER) && !(error_code & PF_ERR_PRESENT) && !(error_code & PF_ERR_RSVD)) {
 		if (current_task && current_task->mm) {
 			vm_area_t *vma = find_vma(current_task->mm, fault_addr);
@@ -236,7 +268,21 @@ void interrupt_PF(exc_frame_t *f){
 	if ((error_code & PF_ERR_PRESENT) && (error_code & PF_ERR_WRITE)) {
 		if (current_task && current_task->mm && fault_addr < USER_VADDR_MAX) {
 			vm_area_t *vma = find_vma(current_task->mm, fault_addr);
-			if (vma && (vma->vm_flags & VM_WRITE) && do_wp_page(current_task->mm, fault_addr) == 0)return;
+			if (vma && (vma->vm_flags & VM_WRITE)) {
+				if (do_wp_page(current_task->mm, fault_addr) == 0)return;
+				int fix = do_wp_fix(current_task->mm, fault_addr);
+				if (fix == 0)return;
+				if (fix == 1) {
+					static int flush_pid = -1;
+					static uintptr_t flush_va = 0;
+					if (flush_pid != (int)current_task->pid || flush_va != (fault_addr & PAGE_MASK)) {
+						flush_pid = (int)current_task->pid;
+						flush_va = fault_addr & PAGE_MASK;
+						set_cr3(get_cr3());
+						return;
+					}
+				}
+			}
 		}
 	}
 pf_error:

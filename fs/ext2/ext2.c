@@ -330,6 +330,8 @@ static struct inode *ext2_iget(struct super_block *sb, uint32_t ino){
     if(type == S_IFDIR)     inode->i_fop = &g_ext2_dir_fops;
     else if(type == S_IFREG)inode->i_fop = &g_ext2_file_fops;
     else                    inode->i_fop = NULL;
+    if(type == S_IFCHR || type == S_IFBLK)inode->i_rdev = di.i_block[0];
+    else inode->i_rdev = 0;
     //符号链接目标: 不超过 60 字节时直接存在 i_block 里
     if(type == S_IFLNK && di.i_size < EXT2_LINK_MAX){
         if(di.i_size <= 60){

@@ -11,6 +11,9 @@
 #include <idt.h>
 #include <task.h>
 
+
+#define USER_PRINTK_LEVEL 2 //用户程序可打印的最低级别
+
 int early_printk(const char* fmt, ...){
 	char buf[256];
 	__builtin_va_list args;
@@ -90,12 +93,12 @@ int InitPrintk(){
 	info_head = 0;
 	info_count = 0;
 	console_read = 0;
-	CreateKernelThread(task_putlog,8192,"Kernel Log");
+	CreateKernelThread(task_putlog,4096,"Kernel Log");
 	return 0;
 }
 
 //把一条已格式化的文本按给定级别写入环形缓冲区
-static void printk_buffer_write(int level, int length, const char *msg){
+static void printk_buffer_write(int level, int length, const char *msg,int fac){
 	int len, idx;
 	PRINTK_LOG_INFO_t *info;
 	uint64_t iflags;
@@ -120,6 +123,8 @@ static void printk_buffer_write(int level, int length, const char *msg){
 	info->start = text_pos;
 	info->length = length;
 	text_pos += len;
+	if(((fac <= 0x11) && (fac >= 0x00)) || (fac == PRINTK_FAC_OTHER))info->fac = (uint8_t)fac;
+	else info->fac = PRINTK_FAC_KERNEL;
 	printk_restore_irq(iflags);
 }
 
@@ -139,7 +144,7 @@ int printk(const char* fmt, ...){
 	__builtin_va_start(args, fmt);
 	ret = vsprintf(buf, msg, args);
 	__builtin_va_end(args);
-	printk_buffer_write(level, ret, buf);
+	printk_buffer_write(level, ret, buf, PRINTK_FAC_KERNEL);
 	return ret;
 fallback:
     //未初始化时回退到无级别解析的直出
@@ -158,8 +163,10 @@ void printk_log(int level, const char *msg){
 		TTY_PrintChar('\n', CurrentConsoleStyle.TextColor);
 		return;
 	}
+	int fac = (level >> 3) & 0xFF;
+	level = level & 0x7;
 	if(level < 0 || (level > PRINTK_LVL_DEBUG && level != PRINTK_LVL_NONE))level = PRINTK_LVL_INFO;
-	printk_buffer_write(level, (int)strlen(msg), msg);
+	printk_buffer_write(level, (int)strlen(msg), msg, fac);
 }
 
 void print_to_console(int count){
@@ -184,7 +191,8 @@ void print_to_console(int count){
 		info = &PRINTK_log_info[(idx + i) % PRINTK_COUNT_MAX];
 		if (info->start < 0 || info->length < 0 || info->start + info->length >= PRINTK_TEXT_BUFFER_SIZE)continue;//文本已被覆盖的陈旧条目
 		if (info->level > PRINTK_LVL_INFO)continue;//DEBUG 级只进环形缓冲区，不上屏
-		//无等级→原样直出，不套任何格式
+		if((info->fac != PRINTK_FAC_KERNEL) && (info->level > USER_PRINTK_LEVEL))continue;//非内核设施的严重级别日志不显示
+		//无等级，原样直出，不套任何格式
 		if (info->level == PRINTK_LVL_NONE) {
 			int show_len = (info->length < 256) ? info->length : 256;
 			memcpy(buf, &PRINTK_text_buffer[info->start], (size_t)show_len);

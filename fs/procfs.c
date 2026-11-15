@@ -13,6 +13,7 @@
 #include <irq.h>
 #include <drives/timer.h>
 #include <syscalls.h>
+#include <anon.h>
 
 #define PROC_BUF_MAX 3072//单个伪文件内容上限
 
@@ -46,6 +47,8 @@ enum {
     PROC_K_LIMITS,      // /proc/<pid>/limits
     PROC_K_OOM_SCORE_ADJ,// /proc/<pid>/oom_score_adj
     PROC_K_OOM_SCORE,   // /proc/<pid>/oom_score
+    PROC_K_FDINFODIR,   //进程fdinfo目录
+    PROC_K_FDINFO,      //单个fd的fdinfo文件
 };
 
 //每个proc inode的私有信息
@@ -65,6 +68,8 @@ typedef struct proc_inode_info {
 #define PROC_INO_PIDFILE(p,k)((uint64_t)((uint64_t)(p) * 16 + 8 + (k)))
 #define PROC_INO_FDDIR(p)    ((uint64_t)((uint64_t)(p) * 16 + 23))
 #define PROC_INO_FDLINK(p,f) ((uint64_t)(0x10000000ULL + (uint64_t)(p) * 1024 + (uint64_t)(f)))
+#define PROC_INO_FDINFODIR(p) ((uint64_t)((uint64_t)(p) * 16 + 24))
+#define PROC_INO_FDINFO(p,f)  ((uint64_t)(0x20000000ULL + (uint64_t)(p) * 1024 + (uint64_t)(f)))
 #define PROC_INO_SYSDIR      ((uint64_t)0x20000001ULL)
 #define PROC_INO_SYSKERNELDIR ((uint64_t)0x20000002ULL)
 #define PROC_INO_SYSFSDIR    ((uint64_t)0x20000003ULL)
@@ -201,7 +206,7 @@ static struct inode *proc_iget(struct super_block *sb, uint64_t ino, uint32_t ki
     inode->i_nlink = 1;
     inode->i_fop = &g_proc_file_fops;
     //根目录或或进程目录，设置为目录
-    if(kind == PROC_K_ROOT || kind == PROC_K_PIDDIR || kind == PROC_K_FDDIR || kind == PROC_K_SYSDIR || kind == PROC_K_SYSKERNELDIR || kind == PROC_K_SYSFSDIR){
+    if(kind == PROC_K_ROOT || kind == PROC_K_PIDDIR || kind == PROC_K_FDDIR || kind == PROC_K_FDINFODIR || kind == PROC_K_SYSDIR || kind == PROC_K_SYSKERNELDIR || kind == PROC_K_SYSFSDIR){
         inode->i_mode = (uint16_t)(S_IFDIR | 0555);
         inode->i_nlink = 2;
         inode->i_op = &g_proc_dir_iops;
@@ -457,6 +462,18 @@ static int proc_gen_cmdline_root(char *out, int cap){
     return sprintf(out, "root=/dev/nvme0n1p2 rw console=ttyS0\n");
 }
 
+// /proc/<pid>/fdinfo/<fd>内容
+static int proc_gen_fdinfo(char *out, int cap, uint32_t pid, uint32_t fd){
+    int n = sprintf(out, "pos:\t0\nflags:\t02\nmnt_id:\t0\nino:\t0\n");
+    if(n >= cap)return n;
+    if(!current_task || (int)fd < 0 || (int)fd >= MAX_FD)return n;
+    if(pid != (uint32_t)current_task->pid)return n;
+    if(!current_task->files[fd].used || !current_task->files[fd].anon)return n;
+    long p = AnonPidFdPid((int)fd);
+    if(p > 0)n += sprintf(out + n, "Pid:\t%d\nNSpid:\t%d\n", (int)p, (int)p);
+    return n;
+}
+
 //cgroup控制器列表
 static int proc_gen_cgroups(char *out, int cap){
     return sprintf(out,
@@ -521,6 +538,7 @@ static int proc_gen(char *out, int cap, const proc_inode_info_t *ii){
         case PROC_K_LIMITS:  return proc_gen_limits(out, cap);
         case PROC_K_OOM_SCORE_ADJ: return sprintf(out, "0\n");
         case PROC_K_OOM_SCORE:     return sprintf(out, "0\n");
+        case PROC_K_FDINFO:        return proc_gen_fdinfo(out, cap, ii->pid, ii->fd);
         default:             return -EINVAL;
     }
 }
@@ -624,6 +642,7 @@ static struct dentry *proc_lookup(struct inode *dir, struct dentry *dentry, unsi
             }
         }
         if(len == 2 && memcmp(name, "fd", 2) == 0 && TaskFind((pid_t)di->pid))return proc_add(dir, dentry, PROC_INO_FDDIR(di->pid), PROC_K_FDDIR, di->pid, 0);//fd目录
+        if(len == 6 && memcmp(name, "fdinfo", 6) == 0 && TaskFind((pid_t)di->pid))return proc_add(dir, dentry, PROC_INO_FDINFODIR(di->pid), PROC_K_FDINFODIR, di->pid, 0);//fdinfo目录
     }else if(di->kind == PROC_K_SYSDIR){
         if(len == 6 && memcmp(name, "kernel", 6) == 0)return proc_add(dir, dentry, PROC_INO_SYSKERNELDIR, PROC_K_SYSKERNELDIR, 0, 0);
         if(len == 2 && memcmp(name, "fs", 2) == 0)return proc_add(dir, dentry, PROC_INO_SYSFSDIR, PROC_K_SYSFSDIR, 0, 0);
@@ -640,6 +659,11 @@ static struct dentry *proc_lookup(struct inode *dir, struct dentry *dentry, unsi
         int fd = proc_parse_num(name, len);
         if(t && fd >= 0 && fd < MAX_FD && t->files[fd].used)
             return proc_add(dir, dentry, PROC_INO_FDLINK(di->pid, fd), PROC_K_FDLINK, di->pid, (uint32_t)fd);
+    //fdinfo目录下的描述符信息文件
+    }else if(di->kind == PROC_K_FDINFODIR){
+        task_struct *t = TaskFind((pid_t)di->pid);
+        int fd = proc_parse_num(name, len);
+        if(t && fd >= 0 && fd < MAX_FD && t->files[fd].used)return proc_add(dir, dentry, PROC_INO_FDINFO(di->pid, fd), PROC_K_FDINFO, di->pid, (uint32_t)fd);
     }
     d_add(dentry, NULL);//负缓存
     return NULL;
@@ -675,6 +699,7 @@ static int proc_iterate(struct file *f,void *ctx,int (*emit)(void *ctx,const cha
     }else if(ii->kind == PROC_K_PIDDIR){
         for(int i = 0;i < PROC_NPIDFILES;i ++)emit(ctx, g_proc_pidfiles[i].name,(int)strlen(g_proc_pidfiles[i].name),PROC_INO_PIDFILE(ii->pid, i + 1), S_IFREG, off ++);
         emit(ctx, "fd", 2, PROC_INO_FDDIR(ii->pid), S_IFDIR, off ++);
+        emit(ctx, "fdinfo", 6, PROC_INO_FDINFODIR(ii->pid), S_IFDIR, off ++);
     }else if(ii->kind == PROC_K_SYSDIR){
         emit(ctx, "kernel", 6, PROC_INO_SYSKERNELDIR, (int)S_IFDIR, 0);
         emit(ctx, "fs", 2, PROC_INO_SYSFSDIR, (int)S_IFDIR, 1);
@@ -692,6 +717,16 @@ static int proc_iterate(struct file *f,void *ctx,int (*emit)(void *ctx,const cha
                 char name[12];
                 int n = sprintf(name, "%d", fd);
                 emit(ctx, name, n, PROC_INO_FDLINK(ii->pid, fd), S_IFLNK, off ++);
+            }
+        }
+    }else if(ii->kind == PROC_K_FDINFODIR){
+        task_struct *t = TaskFind((pid_t)ii->pid);
+        if(t){
+            for(int fd = 0;fd < MAX_FD;fd ++){
+                if(!t->files[fd].used)continue;
+                char name[12];
+                int n = sprintf(name, "%d", fd);
+                emit(ctx, name, n, PROC_INO_FDINFO(ii->pid, fd), S_IFREG, off ++);
             }
         }
     }

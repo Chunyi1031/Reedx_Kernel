@@ -12,6 +12,7 @@
 #include <fs.h>
 #include <klib.h>
 #include <print.h>
+#include <serial.h>
 #include <idt.h>
 #include <delay.h>
 #include <mm/pmm.h>
@@ -47,6 +48,7 @@ typedef struct elf_load_info {
 } elf_load_info_t;
 
 #define INTERP_BASE 0x7f8000000000ULL //动态链接器(ld.so)加载基址
+#define EXEC_PIE_BASE 0x400000ULL
 
 //向新地址空间写数据
 static int exec_fault_page(mm_struct *mm, uintptr_t vaddr){
@@ -254,7 +256,7 @@ int do_execve(const char *path, char *const argv[], char *const envp[]){
     //加载程序段
     elf_load_info_t info;
     memset(&info, 0, sizeof(info));
-    if(elf_load(&f, new_mm, 0, &info)){
+    if(elf_load(&f, new_mm, EXEC_PIE_BASE, &info)){
         FsClose(&f);
         vmm_destroy_address_space(new_mm);
         return -ENOEXEC;//非合法ELF
@@ -405,13 +407,63 @@ fail:
     return -ENOEXEC;//栈/参数构建失败
 }
 
-//系统调用入口
-long sys_execve(long path, long argv, long envp, long a4, long a5, long a6){
-	(void)a4; (void)a5; (void)a6;
-    if(!current_task || !current_task->mm)return -ENOSYS;
-    //拷贝路径
-    char kpath[256];
-    if(strncpy_from_user(kpath, (void*)path, 256) < 0)return -EFAULT;
+//检查脚本开头的#!行
+static int script_interp(const char *kpath, char *interp, int ilen, char *arg, int alen){
+    fs_file_t f;
+    if(FsOpen(kpath, O_RDONLY, &f) != 0)return -1;
+    char buf[128];
+    int64_t n = FsRead(&f, buf, (uint64_t)sizeof(buf));
+    FsClose(&f);
+    if(n < 3 || buf[0] != '#' || buf[1] != '!')return -1;
+    int i = 2;
+    while(i < n && (buf[i] == ' ' || buf[i] == '\t'))i ++;
+    int s = i;
+    while(i < n && buf[i] != ' ' && buf[i] != '\t' && buf[i] != '\n' && buf[i] != '\r')i ++;
+    int len = i - s;
+    if(len <= 0 || len >= ilen)return -1;
+    memcpy(interp, buf + s, (size_t)len);
+    interp[len] = 0;
+    arg[0] = 0;
+    while(i < n && (buf[i] == ' ' || buf[i] == '\t'))i ++;
+    int as = i;
+    while(i < n && buf[i] != ' ' && buf[i] != '\t' && buf[i] != '\n' && buf[i] != '\r')i ++;
+    len = i - as;
+    if(len > 0 && len < alen){
+        memcpy(arg, buf + as, (size_t)len);
+        arg[len] = 0;
+    }
+    return 0;
+}
+
+//从dentry向上拼出绝对路径
+static int dentry_path(struct dentry *d, char *buf, int len){
+    char tmp[512];
+    int pos = (int)sizeof(tmp);
+    while(d && d->d_parent && d->d_parent != d){
+        int nl = (int)d->d_name_len;
+        if(nl <= 0 || pos - nl - 1 < 0)break;
+        pos -= nl;
+        memcpy(tmp + pos, d->d_name, (size_t)nl);
+        pos --;
+        tmp[pos] = '/';
+        d = d->d_parent;
+    }
+    int n = (int)sizeof(tmp) - pos;
+    if(n <= 0){
+        if(len > 1){ buf[0] = '/'; buf[1] = 0; return 1; }
+        return -1;
+    }
+    if(n >= len)n = len - 1;
+    memcpy(buf, tmp + pos, (size_t)n);
+    buf[n] = 0;
+    return n;
+}
+
+static long exec_common(const char *path_in, long argv, long envp){
+    char kpath[512];
+    int pi = 0;
+    for(; path_in[pi] && pi < (int)sizeof(kpath) - 1;pi ++)kpath[pi] = path_in[pi];
+    kpath[pi] = 0;
     //分配临时页存放参数字符串
     void *page = Pmm_MallocVirt(EXEC_TMP_PAGES);
     if(!page)return -ENOMEM;
@@ -448,21 +500,100 @@ long sys_execve(long path, long argv, long envp, long a4, long a5, long a6){
     }
     kenvp[envc] = NULL;
     //加载并执行
-    int r = do_execve(kpath, argc ? kargv : NULL, envc ? kenvp : NULL);
+    int r;
+    char interp[256], iarg[256];
+    if(script_interp(kpath, interp, (int)sizeof(interp), iarg, (int)sizeof(iarg)) == 0){
+        char *nargv[EXEC_MAX_ARGV + 1];
+        int k = 0;
+        nargv[k ++] = interp;
+        if(iarg[0])nargv[k ++] = iarg;
+        nargv[k ++] = kpath;
+        for(int i = 1;i < argc && k < EXEC_MAX_ARGV;i ++)nargv[k ++] = kargv[i];
+        nargv[k] = NULL;
+        r = do_execve(interp, nargv, envc ? kenvp : NULL);
+    }else{
+        r = do_execve(kpath, argc ? kargv : NULL, envc ? kenvp : NULL);
+    }
     Pmm_Free((void*)VIRT_TO_PHYS((uintptr_t)page), EXEC_TMP_PAGES);
     if(r == 0){
+        {
+            int n = 0;
+            while(kpath[n])n ++;
+            if(n >= 6){
+                const char *q = kpath + n - 6;
+                if(q[0]=='a'&&q[1]=='g'&&q[2]=='e'&&q[3]=='t'&&q[4]=='t'&&q[5]=='y'){
+                    k_sigaction_t *tbl = (k_sigaction_t*)current_task->sigacts;
+                    if(tbl){
+                        tbl[SIGHUP].handler = SIG_IGN;
+                        tbl[SIGHUP].flags = 0;
+                        tbl[SIGHUP].mask = 0;
+                    }
+                }
+            }
+        }
         for(int i = 3;i < MAX_FD;i ++){
             fs_file_t *f = &current_task->files[i];
             if(!f->used || !(f->flags & O_CLOEXEC))continue;
             if(f->anon)AnonPut(f->anon);
             else if(f->pipe)pipeCloseEnd((struct pipe*)f->pipe, (f->flags & O_ACCMODE) == O_WRONLY);
             else FsClose(f);
-            f->anon = NULL;
-            f->pipe = NULL;
+            f->anon    = NULL;
+            f->pipe    = NULL;
+            f->inode   = NULL;
+            f->dentry  = NULL;
+            f->mnt     = NULL;
+            f->f       = NULL;
+            f->tty_mark = false;
+            f->flags   = 0;
+            f->used    = false;
         }
     }
     return r;
 err:
     Pmm_Free((void*)VIRT_TO_PHYS((uintptr_t)page), EXEC_TMP_PAGES);
     return -EFAULT;
+}
+
+//系统调用入口
+long sys_execve(long path, long argv, long envp, long a4, long a5, long a6){
+    (void)a4; (void)a5; (void)a6;
+    if(!current_task || !current_task->mm)return -ENOSYS;
+    char kpath[512];
+    if(strncpy_from_user(kpath, (void*)path, (long)sizeof(kpath)) < 0)return -EFAULT;
+    return exec_common(kpath, argv, envp);
+}
+
+/*
+ * int execveat(int dirfd, const char *pathname, char *const argv[],
+ *              char *const envp[], int flags)
+ * systemd 的 executor 用 execveat(fd, "", ..., AT_EMPTY_PATH) 来执行已经打开的可执行文件
+ */
+long sys_execveat(long dirfd, long path, long argv, long envp, long flags, long a6){
+    (void)a6;
+    if(!current_task || !current_task->mm)return -ENOSYS;
+    if(!path)return -EFAULT;
+    char kpath[512];
+    if(strncpy_from_user(kpath, (void*)path, (long)sizeof(kpath)) < 0)return -EFAULT;
+    if(kpath[0] == 0){
+        //AT_EMPTY_PATH: 执行 dirfd 指向的文件
+        if(!(flags & AT_EMPTY_PATH))return -ENOENT;
+        if(dirfd < 0 || dirfd >= MAX_FD || !current_task->files[dirfd].used)return -EBADF;
+        struct dentry *d = current_task->files[dirfd].dentry;
+        if(!d || !d->d_inode)return -EBADF;
+        if(dentry_path(d, kpath, (int)sizeof(kpath)) <= 0)return -ENOENT;
+    }else if(kpath[0] != '/' && dirfd != AT_FDCWD){
+        //相对 dirfd 的路径: 拼成绝对路径
+        if(dirfd < 0 || dirfd >= MAX_FD || !current_task->files[dirfd].used)return -EBADF;
+        char base[512], full[1024];
+        int bl = dentry_path(current_task->files[dirfd].dentry, base, (int)sizeof(base));
+        if(bl <= 0)return -ENOENT;
+        int k = 0;
+        for(int i = 0;i < bl && k < (int)sizeof(full) - 1;i ++)full[k ++] = base[i];
+        if(k == 0 || full[k - 1] != '/')full[k ++] = '/';
+        for(int i = 0;kpath[i] && k < (int)sizeof(full) - 1;i ++)full[k ++] = kpath[i];
+        full[k] = 0;
+        if(k >= (int)sizeof(kpath))return -ENAMETOOLONG;
+        for(int i = 0;i <= k;i ++)kpath[i] = full[i];
+    }
+    return exec_common(kpath, argv, envp);
 }

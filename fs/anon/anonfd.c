@@ -15,6 +15,7 @@
 #include <poll.h>
 #include <signals.h>
 #include <irq.h>
+#include <print.h>
 #include <syscalls.h>
 #include <kstring.h>
 

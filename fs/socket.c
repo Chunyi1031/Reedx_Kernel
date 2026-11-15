@@ -13,6 +13,7 @@
 #include <task.h>
 #include <syscalls.h>
 #include <signals.h>
+#include <print.h>
 #include <pipe.h>
 #include <kstring.h>
 #include <mm/pmm.h>

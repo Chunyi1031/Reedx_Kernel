@@ -14,6 +14,7 @@
 #include <mm/vmm.h>
 #include <mm/pmm.h>
 #include <drives/tty.h>
+#include <drives/cdev.h>
 #include <drives/ps2kbd.h>
 #include <idt.h>
 #include <fork.h>
@@ -117,7 +118,19 @@ static long sys_getdents64(long fd, long buf, long count, long a4, long a5, long
 //判断fd是否为控制台表项
 static inline _Bool fd_is_console(long fd){
 	if(!current_task || fd < 0 || fd >= MAX_FD)return false;
-    return current_task->files[fd].used && !current_task->files[fd].inode && !current_task->files[fd].pipe && !current_task->files[fd].anon;
+	fs_file_t *cf = &current_task->files[fd];
+	if(!cf->used)return false;
+	//fd有inode
+	if(cf->inode){
+		if((cf->inode->i_mode & S_IFMT) != S_IFCHR)return false;//检查是否为字符文件
+		//获取主设备号和次设备号
+		uint32_t maj = MAJOR((uint32_t)cf->inode->i_rdev);
+		uint32_t min = MINOR((uint32_t)cf->inode->i_rdev);
+		if(maj == 5 && (min == 0 || min == 1))return true;
+		if(maj == 4)return true;
+		return false;
+	}
+	return !cf->pipe && !cf->anon;//不能为管道和匿名对象
 }
 
 /*
@@ -140,6 +153,10 @@ static long sys_read(long fd, long buf, long count, long a4, long a5, long a6){
 	//键盘读取
 	if((fd == 0 && (!current_task || !current_task->files[0].used)) || (fd_is_console(fd) && (current_task->files[fd].flags & O_ACCMODE) != O_WRONLY)){
 		if(count == 0)return 0;
+		if(current_task && fd >= 0 && fd < MAX_FD && (current_task->files[fd].flags & O_NONBLOCK)){
+			_Bool rdy = current_task->files[fd].tty_mark ? TTY_ReadReady() : (Kbd_Available() > 0);
+			if(!rdy)return -EAGAIN;
+		}
 		if(current_task && fd >= 0 && fd < MAX_FD){
 			if(count > 1)current_task->files[fd].tty_mark = true;
 			if(current_task->files[fd].tty_mark){
@@ -479,7 +496,7 @@ static long sys_dup(long oldfd, long a2, long a3, long a4, long a5, long a6){
 	if(!current_task)return -EBADF;
 	if(oldfd < 0 || oldfd >= MAX_FD)return -EBADF;
 	if(!current_task->files[oldfd].used && oldfd >= 3)return -EBADF;
-	for(int i = 3; i < MAX_FD; i++){
+	for(int i = 0; i < MAX_FD; i++){
 		if(!current_task->files[i].used)return fd_dup_to(oldfd, i);
 	}
 	return -ENFILE;
@@ -526,6 +543,40 @@ static long sys_memfd_create(long name, long flags, long a3, long a4, long a5, l
 #define MS_MOUNT_REMOUNT 32
 #define MS_MOUNT_BIND    4096
 
+/*
+ * int mount(const char *source, const char *target, const char *filesystemtype,
+ *           unsigned long mountflags, const void *data)
+ */
+static int procfd_target(const char *path, int *out){
+    if(!path || !out)return -1;
+    const char *p = path;
+    if(p[0]!='/'||p[1]!='p'||p[2]!='r'||p[3]!='o'||p[4]!='c'||p[5]!='/')return -1;
+    p += 6;
+    if(p[0]=='s'&&p[1]=='e'&&p[2]=='l'&&p[3]=='f'&&p[4]=='/')p += 5;
+    else if(p[0]>='0'&&p[0]<='9'){
+        int pid = 0;
+        while(*p>='0'&&*p<='9'){ pid = pid * 10 + (*p - '0'); if(pid > 1000000)return -1; p ++; }
+        if(!current_task || pid != (int)current_task->pid)return -1;
+        if(p[0]!='/')return -1;
+        p += 1;
+        if(!(p[0]=='t'&&p[1]=='a'&&p[2]=='s'&&p[3]=='k'&&p[4]=='/'))return -1;
+        p += 5;
+        int tid = 0;
+        while(*p>='0'&&*p<='9'){ tid = tid * 10 + (*p - '0'); p ++; }
+        if(!tid || tid != (int)current_task->pid)return -1;
+        if(p[0]!='/')return -1;
+        p += 1;
+    }else return -1;
+    if(p[0]!='f'||p[1]!='d'||p[2]!='/')return -1;
+    p += 3;
+    if(*p<'0'||*p>'9')return -1;
+    int n = 0;
+    while(*p>='0'&&*p<='9'){ n = n * 10 + (*p - '0'); if(n >= MAX_FD)return -1; p ++; }
+    if(*p)return -1;
+    *out = n;
+    return 0;
+}
+
 static long sys_mount(long source, long target, long fstype, long flags, long data, long a6){
     (void)source; (void)data; (void)a6;
     if(!current_task)return -EPERM;
@@ -539,7 +590,26 @@ static long sys_mount(long source, long target, long fstype, long flags, long da
     if(flags & (MS_MOUNT_REMOUNT | MS_MOUNT_BIND)){ VfsMountSeqBump(); return 0; }
     if(!ktype[0]){ VfsMountSeqBump(); return 0; }
     if(strcmp(ktype, "ext2") == 0){ VfsMountSeqBump(); return 0; }
+    int nfd = -1;
+    if(procfd_target(ktarget, &nfd) == 0){
+        if(nfd < 0 || nfd >= MAX_FD || !current_task->files[nfd].used)return -EBADF;
+        struct dentry *d = current_task->files[nfd].dentry;
+        struct vfsmount *m = current_task->files[nfd].mnt;
+        if(!d || !m)return -EBADF;
+        int mr = VfsMountNew(m, d, ktype);
+        if(mr)printk(PRINTK_WARNING"vfs: mount '%s' on fd %d failed %d", ktype, nfd, mr);
+        return mr;
+    }
     return FsMount(ktype, ktarget);
+}
+
+/*
+ * int vhangup(void)
+ * 挂断当前终端上的所有进程
+ */
+static long sys_vhangup(long a1, long a2, long a3, long a4, long a5, long a6){
+	(void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6;
+	return 0;
 }
 
 /*
@@ -1436,6 +1506,24 @@ static long sys_ioctl(long fd, long request, long arg, long a4, long a5, long a6
 		return 0;
 	}
 	case TTY_TIOCSPGRP:return 0;//作业控制设置: 接受并忽略(假装成功)
+	case 0x540E:return 0;        //TIOCSCTTY: agetty/login 设控制终端
+	case 0x5422:return 0;        //TIOCNOTTY: 释放控制终端
+	case 0x5517:return 0;        //TIOCVHANGUP
+	case 0x540B:return 0;        //TCFLSH: 冲洗输入输出
+	case 0x540C:return 0;        //TCSBRK
+	case 0x5409:return 0;        //TCXONC
+	case 0x5429:{                //TIOCGSID: 会话号, 无会话概念时给自身pid
+		int32_t sid = (int32_t)current_task->pid;
+		if(copy_to_user((void*)arg, &sid, sizeof(sid)))return -EFAULT;
+		return 0;
+	}
+	case 0x4B44:{                //KDGKBMODE: 报告 K_XLATE
+		int32_t m = 0;
+		if(copy_to_user((void*)arg, &m, sizeof(m)))return -EFAULT;
+		return 0;
+	}
+	case 0x4B45:return 0;        //KDSKBMODE: 接受并忽略
+	case 0x5606:case 0x5607:return 0;//VT_ACTIVATE / VT_WAITACTIVE
 	case TTY_TIOCGWINSZ:{
 		struct tty_winsize ws;
 		TTY_GetWinsize(&ws);
@@ -2351,7 +2439,7 @@ static long sys_capget(long hdrp, long datap, long a3, long a4, long a5, long a6
 		if(copy_to_user((void*)hdrp, &hdr, sizeof(hdr)))return -EFAULT;
 		return -EINVAL;
 	}
-	if(!datap)return -EFAULT;
+	if(!datap)return 0;//只查版本号
 	for(int i = 0;i < 2;i ++){
 		linux_cap_data_t d;
 		d.effective   = 0xFFFFFFFFU;
@@ -2482,7 +2570,6 @@ static long sys_nanosleep(long req, long rem, long unused, long a4, long a5, lon
 void UserTaskExit(long status){
 	if(current_task && current_task->mm){
 		if(current_task == init_task && (int)status == -1)panic("Init failed: cannot execute init");
-		//通知clear_child_tid(写入0, 供futex/线程库检测退出)
 		if(current_task->clear_child_tid){
 			uint32_t zero = 0;
 			copy_to_user(current_task->clear_child_tid, &zero, sizeof(zero));
@@ -2711,7 +2798,7 @@ long sys_waitpid(long pid, long wstatus, long options, long a4, long a5, long a6
 	if(wstatus){
 		if(copy_to_user((void*)wstatus, &code, sizeof(code)))return -EFAULT;
 	}
-	TaskKill(zombie);//释放内核栈/mm/task_struct
+	if(!(options & WNOWAIT))TaskKill(zombie);//释放内核栈/mm/task_struct
 	return ret;
 }
 
@@ -2726,9 +2813,17 @@ static long sys_waitid(long idtype, long id, long infop, long options, long rusa
 	(void)rusage; (void)a6;
 	if(!current_task || !current_task->mm)return -ECHILD;
 	pid_t child_pid;
-	if(idtype == P_PID)child_pid = (pid_t)id;
-	else if(idtype == P_PGID || idtype == P_ALL)child_pid = -1;
-	else return -EINVAL;
+	if(idtype == P_PID){
+		child_pid = (pid_t)id;
+	}else if(idtype == P_PIDFD){
+		long p = AnonPidFdPid((int)id);
+		if(p <= 0)return -ECHILD;
+		child_pid = (pid_t)p;
+	}else if(idtype == P_PGID || idtype == P_ALL){
+		child_pid = -1;
+	}else{
+		return -EINVAL;
+	}
 	task_struct *zombie;
 	for(;;){
 		zombie = TaskFindZombie(current_task->pid, child_pid);
@@ -2765,7 +2860,7 @@ static long sys_waitid(long idtype, long id, long infop, long options, long rusa
 	int si_code  = killed ? CLD_KILLED : CLD_EXITED;
 	int si_status= killed ? (zombie->sig_exit & 0x7F) : (zombie->exit_code & 0xFF);
 	pid_t zp = zombie->pid;
-	TaskKill(zombie);
+	if(!(options & WNOWAIT))TaskKill(zombie);
 	if(infop){
 		uint8_t si[128];
 		int32_t v;
@@ -3164,7 +3259,7 @@ static long sys_signalfd4(long fd, long mask, long sizemask, long flags, long a5
 static long sys_pidfd_open(long pid, long flags, long a3, long a4, long a5, long a6){
 	(void)a3; (void)a4; (void)a5; (void)a6;
 	if(!current_task)return -EBADF;
-	return AnonPidFdOpen(pid, (int)flags);
+	return AnonPidFdOpen(pid,(int)flags);
 }
 
 /*
@@ -3542,7 +3637,10 @@ static long sys_sendmsg(long fd, long msg, long flags, long a4, long a5, long a6
 		if(copy_from_user(kbuf, iov.base, (unsigned long)chunk))return -EFAULT;
 		//控制消息随第一段数据一起发送
 		int64_t n = SockSendMsg((int)fd, kbuf, (uint64_t)chunk, total ? NULL : ctl, total ? 0 : ctllen, dst[0] ? dst : NULL);
-		if(n < 0){ if(ctl)Pmm_Free((void*)VIRT_TO_PHYS((uintptr_t)ctl), 1); return total ? total : (long)n; }
+		if(n < 0){
+			if(ctl)Pmm_Free((void*)VIRT_TO_PHYS((uintptr_t)ctl), 1);
+			return total ? total : (long)n;
+		}
 		total += (long)n;
 	}
 	if(ctl)Pmm_Free((void*)VIRT_TO_PHYS((uintptr_t)ctl), 1);
@@ -3764,6 +3862,7 @@ void InitSyscall(void){
 	syscall_table[SYS_FORK]       = sys_fork;
 	syscall_table[SYS_VFORK]      = sys_vfork;
 	syscall_table[SYS_EXECVE]     = sys_execve;
+	syscall_table[SYS_EXECVEAT]   = sys_execveat;
 	syscall_table[SYS_EXIT]       = sys_exit;
 	syscall_table[SYS_WAIT4]      = sys_waitpid;
 	syscall_table[SYS_WAITID]     = sys_waitid;
@@ -3771,6 +3870,7 @@ void InitSyscall(void){
 	syscall_table[SYS_CLOSE_RANGE]= sys_close_range;
 	syscall_table[SYS_EXIT_GROUP] = sys_exit_group;
 	syscall_table[SYS_MOUNT]      = sys_mount;
+	syscall_table[SYS_VHANGUP]    = sys_vhangup;
 	syscall_table[SYS_UMOUNT2]    = sys_umount2;
 	syscall_table[SYS_MKDIR]      = sys_mkdir;
 	syscall_table[SYS_MKDIRAT]    = sys_mkdirat;
