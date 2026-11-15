@@ -204,6 +204,7 @@ static int file_bind(fs_file_t *out, struct dentry *d, struct vfsmount *mnt, int
     file->f_op = FileOpsOf(ino);
     if(!file->f_op && (ino->i_mode & S_IFMT) == S_IFCHR){
         FilePut(file);
+        dput(d);
         return -ENXIO;
     }
     file->f_flags = (uint32_t)flags;

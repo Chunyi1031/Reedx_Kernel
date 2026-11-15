@@ -16,6 +16,7 @@
 #define DEVFS_MAX_NODES 32//最多记多少个节点
 
 static const struct inode_operations g_devfs_dir_iops;//目录操作表
+static const struct inode_operations g_devfs_node_iops;//设备节点操作表
 static const struct file_operations  g_devfs_dir_fops;//目录遍历操作表
 
 //一个设备节点
@@ -23,6 +24,8 @@ typedef struct devfs_node {
     char     name[NAMELEN_MAX + 1];//节点名
     uint16_t mode;                 //类型位 + 权限位
     uint32_t dev;                  //主/次设备号
+    uint32_t uid;                  //属主
+    uint32_t gid;                  //属组
     _Bool    used;                 //这个槽位有没有用
 } devfs_node_t;
 
@@ -69,6 +72,29 @@ static int devfs_find(const char *name, uint32_t namelen){
     return -1;
 }
 
+//改属性
+static int devfs_setattr(struct dentry *d, void *iattr){
+    if(!d || !d->d_inode || !iattr)return -ENOENT;
+    struct inode *ino = d->d_inode;
+    struct iattr *ia = (struct iattr*)iattr;
+    devfs_node_t *n = NULL;
+    if(ino->i_ino >= DEVFS_INO(0) && (ino->i_ino - DEVFS_INO(0)) < (uint64_t)g_devfs_count)
+        n = &g_devfs_nodes[ino->i_ino - DEVFS_INO(0)];
+    if(ia->ia_valid & ATTR_MODE){
+        ino->i_mode = (uint16_t)((ino->i_mode & S_IFMT) | (ia->ia_mode & 07777));
+        if(n)n->mode = ino->i_mode;
+    }
+    if(ia->ia_valid & ATTR_UID){
+        ino->i_uid = ia->ia_uid;
+        if(n)n->uid = ia->ia_uid;
+    }
+    if(ia->ia_valid & ATTR_GID){
+        ino->i_gid = ia->ia_gid;
+        if(n)n->gid = ia->ia_gid;
+    }
+    return 0;
+}
+
 //按节点表建inode
 static struct inode *devfs_iget(struct super_block *sb, int idx){
     if(idx < 0 || idx >= g_devfs_count)return NULL;
@@ -76,12 +102,12 @@ static struct inode *devfs_iget(struct super_block *sb, int idx){
     struct inode *inode = IgetLocked(sb, DEVFS_INO(idx));
     if(!inode)return NULL;
     inode->i_mode  = n->mode;
-    inode->i_uid   = 0;
-    inode->i_gid   = 0;
+    inode->i_uid   = n->uid;
+    inode->i_gid   = n->gid;
     inode->i_nlink = 1;
     inode->i_size  = 0;
     inode->i_rdev  = n->dev;
-    inode->i_op    = NULL;//设备节点里没有别的东西可查
+    inode->i_op    = &g_devfs_node_iops;//只用来改属性
     inode->i_fop   = NULL;//打开时按主/次设备号去 cdev 表找驱动
     //目录节点
     if((n->mode & S_IFMT) == S_IFDIR){
@@ -139,8 +165,7 @@ static int devfs_mknod(struct inode *dir, struct dentry *dentry, uint16_t mode, 
     memcpy(n->name, dentry->d_name, (size_t)len);
     n->mode = (uint16_t)(mode & (S_IFMT | 07777));
     n->dev  = (uint32_t)rdev;
-    n->used = true;
-    g_devfs_count ++;
+    n->used = true;    g_devfs_count ++;
     struct inode *inode = devfs_iget(dir->i_sb, idx);
     if(!inode)return -EIO;
     d_add(dentry, inode);
@@ -157,6 +182,11 @@ static const struct inode_operations g_devfs_dir_iops = {
     .lookup = devfs_lookup,
     .mknod  = devfs_mknod,
     .mkdir  = devfs_mkdir,
+    .setattr = devfs_setattr,
+};
+
+static const struct inode_operations g_devfs_node_iops = {
+    .setattr = devfs_setattr,
 };
 
 static const struct file_operations g_devfs_dir_fops = {

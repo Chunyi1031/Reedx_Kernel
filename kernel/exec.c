@@ -308,19 +308,19 @@ int do_execve(const char *path, char *const argv[], char *const envp[]){
     uintptr_t sp = stack_top;
     uintptr_t argv_va[EXEC_MAX_ARGV];
     uintptr_t envp_va[EXEC_MAX_ENVP];
-    for(int i = 0; i < argc; i++){
-        int len = strlen(argv[i]);
-        if(len >= EXEC_ARG_MAX) goto fail;
-        sp -= (uint64_t)len + 1;
-        if(exec_write_mem(new_mm, sp, argv[i], (uint64_t)len + 1))goto fail;
-        argv_va[i] = sp;
-    }
-    for(int i = 0; i < envc; i++){
+    for(int i = envc - 1; i >= 0; i--){
         int len = strlen(envp[i]);
         if(len >= EXEC_ARG_MAX) goto fail;
         sp -= (uint64_t)len + 1;
         if(exec_write_mem(new_mm, sp, envp[i], (uint64_t)len + 1))goto fail;
         envp_va[i] = sp;
+    }
+    for(int i = argc - 1; i >= 0; i--){
+        int len = strlen(argv[i]);
+        if(len >= EXEC_ARG_MAX) goto fail;
+        sp -= (uint64_t)len + 1;
+        if(exec_write_mem(new_mm, sp, argv[i], (uint64_t)len + 1))goto fail;
+        argv_va[i] = sp;
     }
     sp &= ~0xFULL;//16字节对齐
     //AT_RANDOM:16字节随机数据(栈canary等)

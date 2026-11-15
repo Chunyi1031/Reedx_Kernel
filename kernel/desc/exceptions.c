@@ -13,6 +13,7 @@
 #include <print.h>
 #include <signals.h>
 #include <task.h>
+#include <syscalls.h>
 #include <mm/vmm.h>
 #include <mm/pmm.h>
 #include <mm/pgtables.h>
@@ -127,11 +128,15 @@ static void dump_frame(const char *reason, const exc_frame_t *f){
         dump_backtrace(f->rbp);
 }
 
+//用户态异常现场报告
+static void user_fault_report(const char *what, exc_frame_t *f, uint64_t error_code,_Bool have_cr2, uintptr_t cr2);
+
 //异常公共分发函数
 void exc_dispatch(exc_frame_t *f){
 	uint32_t vector = (uint32_t)f->vector;
 	uintptr_t rip   = (uintptr_t)f->rip;
 	uint64_t cs     = f->cs;
+	(void)rip;
 	if (vector < NUM_EXCEPTION_VECTORS){
 		if(vector == INT_GATE_NMI){
 			static volatile uint64_t nmi_counter = 0;
@@ -140,7 +145,7 @@ void exc_dispatch(exc_frame_t *f){
 		}
 		if((cs & 3) == 3){
 			//用户态异常
-			early_printk("%s [USER] pid=%d RIP=%p\n",exception_names[vector],current_task?(int)current_task->pid:-1,rip);
+			user_fault_report(exception_names[vector], f, f->errcode, false, 0);
 			user_exception_exit(exc_to_signal(vector));
 		}
 		print_error();
@@ -221,10 +226,48 @@ static int do_wp_fix(mm_struct *mm, uintptr_t fault_addr){
 	return 0;
 }
 
+//把一个地址对应到用户映射区, 打出所属区间/标志/偏移
+static void user_vma_trace(const char *tag, uintptr_t addr){
+	if(!current_task || !current_task->mm || addr >= USER_VADDR_MAX)return;
+	vm_area_t *v = find_vma(current_task->mm, addr);
+	if(v)
+		early_printk("  %s in %p-%p f=%X off=%X\n", tag, (void*)v->vm_start, (void*)v->vm_end,
+		             (int)v->vm_flags, (int)(addr - v->vm_start));
+	else
+		early_printk("  %s=%p not in any VMA\n", tag, (void*)addr);
+}
+
+static void user_fault_report(const char *what, exc_frame_t *f, uint64_t error_code,
+                              _Bool have_cr2, uintptr_t cr2){
+	uintptr_t rip = (uintptr_t)f->rip;
+	int pid = current_task ? (int)current_task->pid : -1;
+	const char *comm = (current_task && current_task->name[0]) ? current_task->name : "?";
+	if(have_cr2)
+		early_printk("%s [USER] pid=%d(%s) ec=%X RIP=%p RSP=%p CR2=%p\n",
+		             what, pid, comm, (int)error_code, (void*)rip, (void*)f->rsp, (void*)cr2);
+	else
+		early_printk("%s [USER] pid=%d(%s) ec=%X RIP=%p RSP=%p\n",
+		             what, pid, comm, (int)error_code, (void*)rip, (void*)f->rsp);
+	early_printk("  RAX=%p RBX=%p RCX=%p RDX=%p RSI=%p RDI=%p RBP=%p\n",
+	             (void*)f->rax, (void*)f->rbx, (void*)f->rcx, (void*)f->rdx,
+	             (void*)f->rsi, (void*)f->rdi, (void*)f->rbp);
+	early_printk("  R8=%p R9=%p R10=%p R11=%p R12=%p R13=%p R14=%p R15=%p\n",
+	             (void*)f->r8, (void*)f->r9, (void*)f->r10, (void*)f->r11,
+	             (void*)f->r12, (void*)f->r13, (void*)f->r14, (void*)f->r15);
+	user_vma_trace("RIP", rip);
+	if(have_cr2)user_vma_trace("CR2", cr2);
+	//出错指令的前 16 个字节(拿 objdump 对一下就知道是哪条指令)
+	unsigned char ib[16];
+	if(copy_from_user(ib, (void*)rip, 16) == 0){
+		early_printk("  CODE:");
+		for(int i = 0;i < 16;i ++)early_printk(" %X", (int)ib[i]);
+		early_printk("\n");
+	}
+}
+
 void interrupt_PF(exc_frame_t *f){
 	uint64_t fault_addr = read_cr2();
 	uint64_t error_code = f->errcode;
-	uintptr_t rip       = (uintptr_t)f->rip;
 	if((error_code & PF_ERR_PRESENT) && !(error_code & PF_ERR_RSVD) && current_task && current_task->mm){
 		uintptr_t *pp = (uintptr_t*)get_pte((uintptr_t)current_task->mm->pgd, fault_addr & PAGE_MASK, 0, 0);
 		if(!pp || !((*pp) & PTE_PRESENT)){
@@ -288,7 +331,7 @@ void interrupt_PF(exc_frame_t *f){
 pf_error:
 	//用户态缺页且无法处理
 	if(error_code & PF_ERR_USER){
-		early_printk("%s [USER] pid=%d RIP=%p CR2=%p ec=%X\n",exception_names[INT_GATE_PF],current_task?(int)current_task->pid:-1,rip,fault_addr,error_code);
+		user_fault_report(exception_names[INT_GATE_PF], f, error_code, true, fault_addr);
 		user_exception_exit(SIGSEGV);
 	}
 	print_error();
@@ -307,16 +350,8 @@ pf_error:
 volatile uintptr_t gp_recover_ip = 0;
 volatile uint64_t gp_probe_active = 0;
 
-//读MSR
-static inline uint64_t read_msr_at(uint32_t msr){
-	uint32_t lo, hi;
-	__asm__ volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(msr));
-	return ((uint64_t)hi << 32) | lo;
-}
-
 void interrupt_GP(exc_frame_t *f){
 	uint64_t error_code = f->errcode;
-	uintptr_t rip       = (uintptr_t)f->rip;
 	uint64_t cs         = f->cs;
 	if(gp_probe_active && gp_recover_ip){
 		gp_probe_active = 0;
@@ -324,16 +359,7 @@ void interrupt_GP(exc_frame_t *f){
 	}
 	//用户态#GP
 	if((cs & 3) == 3){
-		early_printk("%s [USER] pid=%d ec=%p RIP=%p RSP=%p RAX=%p RBX=%p RCX=%p RDX=%p\n",
-		             exception_names[INT_GATE_GP], current_task?(int)current_task->pid:-1,
-		             (void*)error_code, (void*)rip, (void*)f->rsp, (void*)f->rax, (void*)f->rbx,
-		             (void*)f->rcx, (void*)f->rdx);
-		early_printk("  RSI=%p RDI=%p RBP=%p R8=%p R9=%p R10=%p R11=%p\n",
-		             (void*)f->rsi, (void*)f->rdi, (void*)f->rbp, (void*)f->r8, (void*)f->r9,
-		             (void*)f->r10, (void*)f->r11);
-		early_printk("  R12=%p R13=%p R14=%p R15=%p FS_BASE=%p GS_BASE=%p\n",
-		             (void*)f->r12, (void*)f->r13, (void*)f->r14, (void*)f->r15,
-		             (void*)read_msr_at(0xC0000100), (void*)read_msr_at(0xC0000101));
+		user_fault_report(exception_names[INT_GATE_GP], f, error_code, false, 0);
 		user_exception_exit(SIGSEGV);
 	}
 	printk(PRINTK_EMERG":( #GP");

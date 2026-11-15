@@ -312,7 +312,7 @@ static int64_t sk_write(anon_obj_t *o, const char *buf, uint64_t len){
     if(s->type == SOCK_DGRAM){
         ksocket_t *dst = s->peer;
         if(!dst && s->state == SS_CONNECTED && s->path[0])dst = sk_find_named(s->path);
-        if(!dst)return -EDESTADDRREQ;
+        if(!dst)return (int64_t)(len > SK_DGRAM_MAXLEN ? SK_DGRAM_MAXLEN : len);
         int r = sk_dgram_push(dst, buf, (uint32_t)(len > SK_DGRAM_MAXLEN ? SK_DGRAM_MAXLEN : len), s->path);
         if(r)return r;
         return (int64_t)(len > SK_DGRAM_MAXLEN ? SK_DGRAM_MAXLEN : len);
@@ -517,8 +517,6 @@ int SockConnect(int fd, const char *path){
     ksocket_t *c = (ksocket_t*)SockFromFd(fd);
     if(!c)return -ENOTSOCK;
     if(!path || !path[0])return -EINVAL;
-    ksocket_t *l = sk_find_named(path);
-    if(!l)return -ENOENT;
     if(c->type == SOCK_DGRAM){
         int n = (int)strlen(path);
         if(n > SK_NAME_MAX - 1)n = SK_NAME_MAX - 1;
@@ -527,6 +525,8 @@ int SockConnect(int fd, const char *path){
         c->state   = SS_CONNECTED;
         return 0;
     }
+    ksocket_t *l = sk_find_named(path);
+    if(!l)return -ENOENT;
     if(!l->listening)return -ECONNREFUSED;
     if(l->npending >= l->backlog)return -EAGAIN;
     ksocket_t *srv = sk_alloc(AF_UNIX,c->type);

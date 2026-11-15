@@ -117,6 +117,8 @@
 #define SYS_MKNOD                   133
 #define SYS_STATFS                  137
 #define SYS_FSTATFS                 138
+#define SYS_GETPRIORITY             140
+#define SYS_SETPRIORITY             141
 #define SYS_SCHED_GET_PRIORITY_MAX  146
 #define SYS_SCHED_GET_PRIORITY_MIN  147
 #define SYS_VHANGUP                 153

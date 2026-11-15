@@ -1090,6 +1090,7 @@ static long sys_lstat(long path, long buf, long a3, long a4, long a5, long a6){
 	char kpath[256];
 	if(strncpy_from_user(kpath, (void*)path, 256) < 0)return -EFAULT;
 	stat_t st;
+	memset(&st,0,sizeof(st));
 	long r = FsLstat(kpath,&st);
 	if(r)return r;
 	if(copy_to_user((void*)buf, &st, sizeof(st)))return -EFAULT;
@@ -1177,13 +1178,13 @@ static long sys_newfstatat(long dirfd, long path, long buf, long flags, long a5,
 static long stat_of_fd(long fd, stat_t *st){
 	if(!current_task)return -EBADF;
 	if(fd < 0 || fd >= MAX_FD)return -EBADF;
-	if((fd < 3 && !current_task->files[fd].used) || fd_is_console(fd)){
+	if(fd < 3 && !current_task->files[fd].used){
 		memset(st, 0, sizeof(*st));
 		st->st_dev = 1;
 		st->st_ino = (uint64_t)(uintptr_t)&current_task->files[fd];
 		st->st_nlink = 1;
 		st->st_mode = S_IFCHR | 0666;
-		st->st_rdev = 1;
+		st->st_rdev = MKDEV(4, 1);
 		st->st_blksize = 512;
 		uint64_t now = rtc_get_epoch();
 		st->st_atime = (int64_t)now;
@@ -1300,10 +1301,10 @@ static long sys_statx(long dirfd, long path, long flags, long mask, long buf, lo
 	sx.stx_mtime.tv_nsec = (uint32_t)st.st_mtime_nsec;
 	sx.stx_ctime.tv_sec  = st.st_ctime;
 	sx.stx_ctime.tv_nsec = (uint32_t)st.st_ctime_nsec;
-	sx.stx_dev_major = 0;
-	sx.stx_dev_minor = 1;
-	sx.stx_rdev_major = 0;
-	sx.stx_rdev_minor = (uint32_t)st.st_rdev;
+	sx.stx_dev_major = (uint32_t)MAJOR((uint32_t)st.st_dev);
+	sx.stx_dev_minor = (uint32_t)MINOR((uint32_t)st.st_dev);
+	sx.stx_rdev_major = (uint32_t)MAJOR((uint32_t)st.st_rdev);
+	sx.stx_rdev_minor = (uint32_t)MINOR((uint32_t)st.st_rdev);
 	if(copy_to_user((void*)buf, &sx, sizeof(sx)))return -EFAULT;
 	return 0;
 }
@@ -1427,9 +1428,7 @@ static long sys_symlinkat(long target, long newdirfd, long linkpath, long a4, lo
 	long r = at_split((int)newdirfd, kpath, &dir, name, MAX_NAME);
 	if(r == -ENOSYS)return FsSymlink(ktarget,kpath);
 	if(r < 0)return r;
-	r = FsSymlinkAt(dir, name, ktarget);
-	dput(dir);
-	return r;
+	return FsSymlinkAt(dir, name, ktarget);
 }
 
 /*
@@ -1842,6 +1841,24 @@ static long sys_prlimit64(long pid, long resource, long newlim, long oldlim, lon
 		if(r < 0)return r;
 	}
 	if(oldlim && copy_to_user((void*)oldlim, &old, sizeof(old)))return -EFAULT;
+	return 0;
+}
+
+/*
+ * int getpriority(int which, int who)
+ */
+static long sys_getpriority(long which, long who, long a3, long a4, long a5, long a6){
+	(void)which; (void)who; (void)a3; (void)a4; (void)a5; (void)a6;
+	if(!current_task)return -ESRCH;
+	return 0;
+}
+
+/*
+ * int setpriority(int which, int who, int prio)
+ */
+static long sys_setpriority(long which, long who, long prio, long a4, long a5, long a6){
+	(void)which; (void)who; (void)prio; (void)a4; (void)a5; (void)a6;
+	if(!current_task)return -ESRCH;
 	return 0;
 }
 
@@ -2499,13 +2516,39 @@ static long sys_prctl(long option, long a2, long a3, long a4, long a5, long a6){
 		case 22:  //PR_SET_SECCOMP: 暂不过滤系统调用
 		case 23:  //PR_CAPBSET_DROP: 不记账,直接接受
 		case 38:  //PR_SET_NO_NEW_PRIVS
-		case 40:  //PR_SET_CHILD_SUBREAPER
+		case 36:  //PR_SET_CHILD_SUBREAPER
 		case 8:   //PR_SET_KEEPCAPS
 		case 28:  //PR_SET_SECUREBITS
+		case 4:   //PR_SET_DUMPABLE
+		case 14:  //PR_SET_TIMING
+		case 29:  //PR_SET_TIMERSLACK
+		case 33:  //PR_MCE_KILL
+		case 41:  //PR_SET_THP_DISABLE
+		case 31:  //PR_TASK_PERF_EVENTS_DISABLE
+		case 32:  //PR_TASK_PERF_EVENTS_ENABLE
 			return 0;
-		case 9:   //PR_GET_KEEPCAPS
+		case 7:   //PR_GET_KEEPCAPS
 		case 27:  //PR_GET_SECUREBITS
+		case 13:  //PR_GET_TIMING
+		case 34:  //PR_MCE_KILL_GET
+		case 42:  //PR_GET_THP_DISABLE
 			return 0;
+		//PR_GET_DUMPABLE
+		case 3:{
+			if(a2){
+				int v = 1;
+				if(copy_to_user((void*)a2, &v, sizeof(v)))return -EFAULT;
+			}
+			return 0;
+		}
+		//PR_GET_TIMERSLACK
+		case 30:{
+			if(a2){
+				int v = 50000;
+				if(copy_to_user((void*)a2, &v, sizeof(v)))return -EFAULT;
+			}
+			return 0;
+		}
 		case 24:  //PR_CAPBSET_READ: 声称拥有全部能力
 			return 1;
 		case 39:{//PR_GET_NO_NEW_PRIVS
@@ -2515,7 +2558,7 @@ static long sys_prctl(long option, long a2, long a3, long a4, long a5, long a6){
 			}
 			return 0;
 		}
-		case 41:{//PR_GET_CHILD_SUBREAPER
+		case 37:{//PR_GET_CHILD_SUBREAPER
 			if(a2){
 				int v = 0;
 				if(copy_to_user((void*)a2, &v, sizeof(v)))return -EFAULT;
@@ -3787,6 +3830,8 @@ void InitSyscall(void){
 	syscall_table[SYS_CAPSET]          = sys_capset;
 	syscall_table[SYS_GETRLIMIT]       = sys_getrlimit;
 	syscall_table[SYS_SETRLIMIT]       = sys_setrlimit;
+	syscall_table[SYS_GETPRIORITY]     = sys_getpriority;
+	syscall_table[SYS_SETPRIORITY]     = sys_setpriority;
 	syscall_table[SYS_GETRANDOM]       = sys_getrandom;
 	syscall_table[SYS_GETTIMEOFDAY]    = sys_gettimeofday;
 	syscall_table[SYS_TIME]            = sys_time;

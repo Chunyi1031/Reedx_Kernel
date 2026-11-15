@@ -12,10 +12,27 @@
 #include <signals.h>
 #include <delay.h>
 
+#define ANSI_BLACK     0xFF000000
+#define ANSI_RED       0xFFAA0000
+#define ANSI_GREEN     0xFF00AA00
+#define ANSI_BROWN     0xFFAA5500//即通常说的黄色
+#define ANSI_BLUE      0xFF0000AA
+#define ANSI_MAGENTA   0xFFAA00AA
+#define ANSI_CYAN      0xFF00AAAA
+#define ANSI_LGREY     0xFFAAAAAA//标准灰: 默认前景
+#define ANSI_DGREY     0xFF555555//暗灰
+#define ANSI_LRED      0xFFFF5555
+#define ANSI_LGREEN    0xFF55FF55
+#define ANSI_YELLOW    0xFFFFFF55
+#define ANSI_LBLUE     0xFF5555FF
+#define ANSI_LMAGENTA  0xFFFF55FF
+#define ANSI_LCYAN     0xFF55FFFF
+#define ANSI_WHITE     0xFFFFFFFF
+
 uint16_t TTY_PrintCol = 0;
 uint16_t TTY_PrintRow = 0;
 _Bool TTY_ScreenEnabled = false;
-ConsoleStyle CurrentConsoleStyle = {COLOR_WHITE,COLOR_BLACK};
+ConsoleStyle CurrentConsoleStyle = {ANSI_LGREY,ANSI_BLACK};
 
 #define TTY_CELL_W  CHAR_CELL_W
 #define TTY_CELL_H  CHAR_CELL_H
@@ -49,11 +66,32 @@ static void tty_cursor_draw(uint32_t color,uint32_t bg);
 
 //ANSI0-15号色转帧缓冲颜色
 static const uint32_t g_ansi_pal[16] = {
-    COLOR_BLACK, COLOR_RED,     COLOR_GREEN,   COLOR_YELLOW,
-    COLOR_BLUE,  COLOR_MAGENTA, COLOR_CYAN,    COLOR_LGREY,
-    COLOR_DGREY, COLOR_RED,     COLOR_GREEN,   COLOR_YELLOW,
-    COLOR_BLUE,  COLOR_MAGENTA, COLOR_CYAN,    COLOR_WHITE,
+    ANSI_BLACK, ANSI_RED,      ANSI_GREEN,    ANSI_BROWN,
+    ANSI_BLUE,  ANSI_MAGENTA,  ANSI_CYAN,     ANSI_LGREY,
+    ANSI_DGREY, ANSI_LRED,     ANSI_LGREEN,   ANSI_YELLOW,
+    ANSI_LBLUE, ANSI_LMAGENTA, ANSI_LCYAN,    ANSI_WHITE,
 };
+
+//在16色板里找最接近的一个
+static uint32_t ansi_nearest(int r,int g,int b){
+    int best = 0;
+    long best_d = -1;
+    for(int i = 0;i < 16;i ++){
+        int pr = (int)((g_ansi_pal[i] >> 16) & 0xFF);
+        int pg = (int)((g_ansi_pal[i] >> 8)  & 0xFF);
+        int pb = (int)( g_ansi_pal[i]        & 0xFF);
+        long dr = (long)(r - pr), dg = (long)(g - pg), db = (long)(b - pb);
+        long d = dr * dr + dg * dg + db * db;
+        if(best_d < 0 || d < best_d){ best_d = d; best = i; }
+    }
+    return g_ansi_pal[best];
+}
+
+static uint32_t ansi_brighten(uint32_t c){
+    for(int i = 0;i < 8;i ++)
+        if(g_ansi_pal[i] == c)return g_ansi_pal[8 + i];
+    return c;
+}
 
 //256色转最接近的16色
 static uint32_t ansi_256(int n){
@@ -61,29 +99,17 @@ static uint32_t ansi_256(int n){
     if(n < 16)return g_ansi_pal[n];
     if(n < 232){
         int v = n - 16;
-        int rr = v / 36, gg = (v / 6) % 6, bb = v % 6;
-        _Bool r = (rr * 51) >= 128, g = (gg * 51) >= 128, b = (bb * 51) >= 128;
-        if(r && g && b)return COLOR_WHITE;
-        if(r && g)return COLOR_YELLOW;
-        if(r && b)return COLOR_MAGENTA;
-        if(g && b)return COLOR_CYAN;
-        if(r)return COLOR_RED;
-        if(g)return COLOR_GREEN;
-        if(b)return COLOR_BLUE;
-        return COLOR_BLACK;
+        return ansi_nearest((v / 36) * 51, ((v / 6) % 6) * 51, (v % 6) * 51);
     }
     int v = (n - 232) * 255 / 23;
-    if(v < 64)return COLOR_BLACK;
-    if(v < 160)return COLOR_DGREY;
-    if(v < 224)return COLOR_LGREY;
-    return COLOR_WHITE;
+    return ansi_nearest(v, v, v);
 }
 
 //SGR 7(反显)就是交换前景与背景
 static void tty_make_colors(uint32_t fallback,uint32_t *out_fg,uint32_t *out_bg){
     uint32_t f = g_ansi_fg ? g_ansi_fg : fallback;
     uint32_t b = g_ansi_bg ? g_ansi_bg : CurrentConsoleStyle.BgColor;
-    if(g_ansi_bold && (f == COLOR_GREY || f == COLOR_BLACK))f = COLOR_LGREY;
+    if(g_ansi_bold)f = ansi_brighten(f);
     if(g_ansi_rev){
         uint32_t t = f;
         f = b;
