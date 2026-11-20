@@ -17,6 +17,7 @@ task_struct* CreateKernelThread(void (*entry)(void),uint64_t stack_size,const ch
     task_struct* task = (task_struct*)Pmm_MallocVirt(TASK_STRUCT_PAGES);
     if(!task)return NULL;
     memset(task,0,TASK_STRUCT_PAGES * 4096);
+    TaskFpuReset(task);
     //分配栈
     uint32_t stack_pages = ((stack_size + 4095) & ~4095) / 4096;
     stack_size = stack_pages * 4096;

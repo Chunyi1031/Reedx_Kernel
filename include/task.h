@@ -35,6 +35,11 @@ typedef struct task_context {
 
 typedef struct list_node wait_queue_head_t;//等待队列头
 
+//FPU/SIMD上下文保存区
+typedef struct {
+    uint8_t raw[512];
+} __attribute__((aligned(16))) fpu_area_t;
+
 //初始化等待队列头
 static inline void waitq_init(wait_queue_head_t *wq){
     wq->prev = wq;
@@ -77,9 +82,12 @@ typedef struct task_struct {
     struct list_node    list;       //就绪链表节点
     struct list_node    wait_node;  //等待队列节点
     uint64_t            wake_up_ticks;//msleep超时tick
+    fpu_area_t          fpu;        //FXSAVE区
     struct path fs_cwd;             //当前工作目录
     fs_file_t           files[MAX_FD];//文件描述符表(0/1/2保留stdin/out/err)
 } task_struct;
+
+void TaskFpuReset(task_struct *t);//把一份任务的FPU状态复位成"刚上电"的样子
 
 #define TASK_STRUCT_PAGES 4 //task_struct占用的页数
 #define TASK_KERNEL_STACK_PAGES 4 //用户任务内核栈页数

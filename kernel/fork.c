@@ -50,6 +50,7 @@ pid_t do_fork_ex(uintptr_t child_stack, uint64_t tls){
 		return -1;
 	}
 	memset(child, 0, TASK_STRUCT_PAGES * 4096);
+	TaskFpuReset(child);
 	memset(stack, 0, TASK_KERNEL_STACK_PAGES * 4096);
 	cli();
 	//拷贝父进程当前内核栈帧到子栈对应位置

@@ -100,12 +100,30 @@ void fill_utsname(){
     strcpy(system_utsname.domainname,"(none)");
 }
 
+//初始化CR4
+static void cpu_init_cr4(void){
+	uint32_t eax = 0, ebx = 0, ecx = 0, edx = 0, max_leaf;
+	uint64_t cr4 = 0;
+	__asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(0));
+	max_leaf = eax;
+	__asm__ volatile("mov %%cr4,%0" : "=r"(cr4));
+	cr4 |= (1ULL << 9);
+	cr4 |= (1ULL << 10);
+	cr4 &= ~(1ULL << 18);
+	if(max_leaf >= 7){
+		__asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(7), "c"(0));
+		if(ebx & 1U)cr4 |= (1ULL << 16);
+	}
+	__asm__ volatile("mov %0,%%cr4" : : "r"(cr4) : "memory");
+}
+
 void KernelMain(){
     //初始化系统表
     setup_gdt();
     setup_tss();
     setup_idt();
     setup_exceptions();
+    cpu_init_cr4();//配置CR4(SSE/FSGSBASE)
     tsc_calibrate();//校准TSC
     rtc_init();//初始化时钟
     InitAPIC();//初始化APIC

@@ -124,6 +124,7 @@ void TaskInit(){
     kernel_task = (task_struct*)Pmm_MallocVirt(TASK_STRUCT_PAGES);
     if (!kernel_task) SYSTEM_STOP();
     memset(kernel_task, 0, TASK_STRUCT_PAGES * 4096);
+    TaskFpuReset(kernel_task);
     kernel_task->pid = 0;
     kernel_task->tgid = 0;
     kernel_task->state = TASK_READY;
@@ -613,6 +614,13 @@ void cond_broadcast(condition_t *cv){
 	spin_unlock_irqrestore(&cv->lock, flags);
 }
 
+void TaskFpuReset(task_struct *t){
+    if(!t)return;
+    memset(&t->fpu, 0, sizeof(t->fpu));
+    *(uint16_t *)(t->fpu.raw + 0)  = 0x037F;//x87 FCW
+    *(uint32_t *)(t->fpu.raw + 24) = 0x1F80;//MXCSR
+}
+
 //保存上文，切换下文
 __attribute__((naked))
 void switch_to(void *prev, void *next) {
@@ -698,6 +706,8 @@ void schedule(){
         if(prev->mm) prev->fs_base = task_rdmsr(IA32_FS_BASE);
         if(next->mm)task_wrmsr(IA32_FS_BASE, next->fs_base);
         current_task = next;
+        __asm__ volatile("fxsave %0" : "=m"(prev->fpu) : : "memory");
+        __asm__ volatile("fxrstor %0" : : "m"(next->fpu) : "memory");
         switch_to(&prev->context.rsp, &next->context.rsp);//切换任务上下文
     }
     //清理终止任务

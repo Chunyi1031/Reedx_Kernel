@@ -19,6 +19,7 @@ task_struct* CreateProcess(uintptr_t entry, mm_struct* mm, const char* name) {
     task_struct* task = (task_struct*)Pmm_MallocVirt(TASK_STRUCT_PAGES);
     if(!task)return NULL;
     memset(task,0,TASK_STRUCT_PAGES * 4096);
+    TaskFpuReset(task);
     //分配内核栈
     void* stack = Pmm_MallocVirt(TASK_KERNEL_STACK_PAGES);
     if(!stack){
