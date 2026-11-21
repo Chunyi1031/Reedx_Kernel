@@ -6,7 +6,7 @@ Copy
 System.img
 kernel.elf
 OVMF.fd
-qemu.log
+*.log
 app/
 docs/
 scripts/mk-testdisk.sh

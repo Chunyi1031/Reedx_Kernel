@@ -36,6 +36,8 @@
 #define SYS_ACCESS                  21
 #define SYS_PIPE                    22
 #define SYS_SELECT                  23
+#define SYS_MSYNC                   26
+#define SYS_MINCORE                 27
 #define SYS_MADVISE                 28
 #define SYS_DUP                     32
 #define SYS_DUP2                    33
@@ -68,6 +70,7 @@
 #define SYS_KILL                    62
 #define SYS_UNAME                   63
 #define SYS_FCNTL                   72
+#define SYS_FLOCK                   73
 #define SYS_FSYNC                   74
 #define SYS_FDATASYNC               75
 #define SYS_TRUNCATE                76
@@ -91,6 +94,7 @@
 #define SYS_GETRLIMIT               97
 #define SYS_SYSINFO                 99
 #define SYS_GETUID                  102
+#define SYS_SYSLOG                  103
 #define SYS_GETGID                  104
 #define SYS_SETUID                  105
 #define SYS_SETGID                  106
@@ -150,6 +154,7 @@
 #define SYS_SCHED_GETAFFINITY       204
 #define SYS_GETDENTS64              217
 #define SYS_SET_TID_ADDRESS         218
+#define SYS_FADVISE64               221
 #define SYS_CLOCK_GETTIME           228
 #define SYS_CLOCK_GETRES            229
 #define SYS_CLOCK_NANOSLEEP         230
@@ -174,7 +179,12 @@
 #define SYS_FACCESSAT               269
 #define SYS_PSELECT6                270
 #define SYS_PPOLL                   271
+#define SYS_UNSHARE                 272
 #define SYS_SET_ROBUST_LIST         273
+#define SYS_SPLICE                  275
+#define SYS_TEE                     276
+#define SYS_SYNC_FILE_RANGE         277
+#define SYS_VMSPLICE                278
 #define SYS_UTIMENSAT               280
 #define SYS_EPOLL_PWAIT             281
 #define SYS_TIMERFD_CREATE          283
@@ -190,15 +200,28 @@
 #define SYS_INOTIFY_INIT1           294
 #define SYS_RT_TGSIGQUEUEINFO       297
 #define SYS_PRLIMIT64               302
+#define SYS_NAME_TO_HANDLE_AT       303
+#define SYS_SETNS                   308
 #define SYS_RENAMEAT2               316
 #define SYS_GETRANDOM               318
 #define SYS_MEMFD_CREATE            319
+#define SYS_BPF                     321
 #define SYS_EXECVEAT                322
 #define SYS_MEMBARRIER              324
+#define SYS_COPY_FILE_RANGE         326
 #define SYS_STATX                   332
 #define SYS_PIDFD_SEND_SIGNAL       424
 #define SYS_PIDFD_OPEN              434
 #define SYS_CLOSE_RANGE             436
+#define SYS_OPENAT2                 437
+#define SYS_FACCESSAT2              439
+#define SYS_EPOLL_PWAIT2            441
+#define SYS_FCHMODAT2               452
+
+#define LOCK_SH                     1
+#define LOCK_EX                     2
+#define LOCK_NB                     4
+#define LOCK_UN                     8
 #define AT_FDCWD                    (-100)
 #define AT_EMPTY_PATH               0x1000  //path 为空字符串时对 dirfd 自身操作(glibc fstat 用它)
 #define AT_SYMLINK_NOFOLLOW         0x100   //不跟随符号链接

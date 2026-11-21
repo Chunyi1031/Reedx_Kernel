@@ -105,6 +105,7 @@ int FsGetcwd(char *buf, int size);//取当前工作目录的绝对路径,返回�
 struct dentry *FsDirOfFd(int fd);//fd对应的目录dentry
 int FsOpen(const char *path, int flags, fs_file_t *out);//打开文件
 int FsOpenAt(struct dentry *dir, const char *name, int flags, fs_file_t *out);//在目录dentry下打开
+int FsOpenDentry(struct dentry *d, struct vfsmount *mnt, int flags, fs_file_t *out);//按目录项再打开一次
 int FsMkdir(const char *path, int mode);//创建目录
 int FsMkdirAt(struct dentry *dir, const char *name, int mode);//在目录dentry下创建目录
 int FsUnlink(const char *path, int isdir);//删除文件/目录

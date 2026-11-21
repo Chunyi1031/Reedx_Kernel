@@ -35,9 +35,7 @@ static inline void l_del(struct list_node *n){
     n->prev = n->next = NULL;
 }
 
-//★ 目录的 children 链用的是 dentry->d_alias 节点,
-//   反查时必顶用 d_alias 的偏移(不是 d_child)
-#define alias_dentry(node) ((struct dentry*)((uintptr_t)(node) - __builtin_offsetof(struct dentry, d_alias)))
+#define alias_dentry(node) ((struct dentry*)((uintptr_t)(node) - __builtin_offsetof(struct dentry, d_fsnode)))
 
 //==================== 文件操作 ====================
 static int64_t ramfs_read(struct file *f, char *buf, uint64_t len, uint64_t *pos){
@@ -71,15 +69,17 @@ static int ramfs_reserve(ramfs_inode_info_t *ri, uint64_t need){
 }
 
 static int64_t ramfs_write(struct file *f, const char *buf, uint64_t len, uint64_t *pos){
-    struct inode *inode = f->f_inode;
-    ramfs_inode_info_t *ri = RAMFS_INFO(inode);
+    struct inode *f_inode = f->f_inode;
+    ramfs_inode_info_t *ri = RAMFS_INFO(f_inode);
     if(!ri)return -EINVAL;
-    uint64_t need = *pos + len;
-    if(inode->i_size + len < need)return -ENOSPC;   //溢出保护
-    if(ramfs_reserve(ri, need))return -ENOSPC;
-    memcpy(ri->data + *pos, buf, len);
-    *pos += len;
-    if(*pos > inode->i_size)inode->i_size = *pos;
+    if(!len)return 0;
+    uint64_t end = *pos + len;
+    if(end < *pos)return -ENOSPC;
+    if(ramfs_reserve(ri, end))return -ENOSPC;
+    memcpy(ri->data + *pos, buf, (size_t)len);
+    *pos = end;
+    if(end > f_inode->i_size)f_inode->i_size = end;
+    f_inode->i_mtime_s = f_inode->i_ctime_s = (int64_t)rtc_get_epoch();
     return (int64_t)len;
 }
 
@@ -114,18 +114,27 @@ static const struct file_operations g_ramfs_fops = {
 static void ramfs_link_child(struct inode *dir, struct dentry *dentry){
     ramfs_inode_info_t *ri = RAMFS_INFO(dir);
     if(!ri)return;
-    l_add_tail(&dentry->d_alias, &ri->children);
+    if(dentry->d_fsnode.next)l_del(&dentry->d_fsnode);//已经在链上就先摘下来,避免重复挂
+    l_add_tail(&dentry->d_fsnode, &ri->children);
 }
 
 static void ramfs_unlink_child(struct inode *dir, struct dentry *dentry){
     (void)dir;
-    if(dentry->d_alias.next)l_del(&dentry->d_alias);
+    if(dentry->d_fsnode.next)l_del(&dentry->d_fsnode);
 }
 
 static struct inode *ramfs_new_inode(struct inode *dir, uint16_t mode){
     struct super_block *sb = dir->i_sb;
-    struct inode *inode = IgetLocked(sb, sb->s_ino_next ++);
-    if(!inode)return NULL;
+    struct inode *inode = NULL;
+    while(1){
+        struct inode *cand = IgetLocked(sb, sb->s_ino_next ++);
+        if(!cand)return NULL;
+        if(cand->i_state & I_NEW){
+            inode = cand;
+            break;
+        }
+        Iput(cand);
+    }
     inode->i_mode  = mode;
     inode->i_uid   = CurrentCred()->euid;
     inode->i_gid   = CurrentCred()->egid;
@@ -156,6 +165,12 @@ static struct dentry *ramfs_lookup(struct inode *dir, struct dentry *dentry, uns
             d_add(dentry, d->d_inode);
             return dentry;
         }
+    }
+    struct dentry *hit = d_lookup_by_inode(dir, dentry->d_name);
+    if(hit){
+        d_add(dentry, hit->d_inode);
+        dput(hit);
+        return dentry;
     }
     d_add(dentry, NULL);   //负缓存
     return NULL;
@@ -255,6 +270,18 @@ static int ramfs_setattr(struct dentry *dentry, void *iattr){
     if(ia->ia_valid & ATTR_UID)inode->i_uid = ia->ia_uid;
     if(ia->ia_valid & ATTR_GID)inode->i_gid = ia->ia_gid;
     if(ia->ia_valid & ATTR_CTIME)inode->i_ctime_s = ia->ia_ctime;
+    if(ia->ia_valid & ATTR_SIZE){
+        if((inode->i_mode & S_IFMT) == S_IFDIR)return -EISDIR;
+        uint64_t newsz = ia->ia_size;
+        ramfs_inode_info_t *ri = RAMFS_INFO(inode);
+        if(!ri)return -EIO;
+        if(newsz > inode->i_size){
+            if(ramfs_reserve(ri, newsz))return -ENOSPC;
+            memset(ri->data + inode->i_size, 0, (size_t)(newsz - inode->i_size));//扩展部分归零
+        }
+        inode->i_size = newsz;
+        inode->i_mtime_s = inode->i_ctime_s = (int64_t)rtc_get_epoch();
+    }
     return 0;
 }
 

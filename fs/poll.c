@@ -71,6 +71,7 @@ short PollFdReady(long fd, short want){
     if(!f->used)return FSPOLL_NVAL;
     if(f->anon)return AnonPoll(f->anon,want);
     if(f->pipe)return poll_pipe_ready(f);
+    if(f->f && f->f->f_op && f->f->f_op->poll)return f->f->f_op->poll(f->f);
     if(f->f && ProcInodeIsMountinfo(f->f->f_inode)){
         uint64_t seq = VfsMountSeq();
         if(f->f->f_version == seq)return 0;

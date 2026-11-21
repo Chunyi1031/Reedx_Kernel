@@ -149,6 +149,7 @@ struct file_operations {
     int     (*release)(struct inode *inode, struct file *f);//最后一个引用关闭时调用
     int     (*iterate)(struct file *f, void *ctx,int (*emit)(void *ctx, const char *name, int namelen,uint64_t ino, int type, int64_t next_off));// 目录遍历
     int     (*fsync)  (struct file *f, int datasync);// 刷盘(fsync/fdatasync)
+    short   (*poll)   (struct file *f);//就绪事件位(poll/epoll)
 };
 
 //inode节点
@@ -190,6 +191,7 @@ struct dentry {
     struct list_node    d_subdirs;  // 本目录的**子 dentry 链头**(子项用 d_child 挂进来)
     struct list_node    d_child;    // 作为子项挂在 d_parent->d_subdirs 上的节点
     struct list_node    d_alias;    // 挂在 inode->i_dentry上的节点
+    struct list_node    d_fsnode;   // ★FS 私有子链节点(tmpfs/cgroupfs 的目录子项链), 不能与 d_alias 共用
     struct vfsmount    *d_mounted;  // 非 NULL 表示这个目录上挂了别的文件系统
 };
 
@@ -238,6 +240,8 @@ int           IcacheSelfTest(void);
 //目录项缓存(dcache)
 struct dentry *d_alloc(struct dentry *parent, const char *name);//分配一个dentry
 struct dentry *d_lookup(struct dentry *parent, const char *name);
+struct dentry *d_lookup_subdirs(struct dentry *parent, const char *name);
+struct dentry *d_lookup_by_inode(struct inode *dir_inode, const char *name);
 void          d_add(struct dentry *dentry, struct inode *inode);
 void          d_drop(struct dentry *dentry);
 void          d_invalidate(struct dentry *dentry);

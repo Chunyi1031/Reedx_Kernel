@@ -14,6 +14,7 @@
 #include <drives/timer.h>
 #include <syscalls.h>
 #include <anon.h>
+#include <print.h>
 
 #define PROC_BUF_MAX 3072//单个伪文件内容上限
 
@@ -24,6 +25,7 @@ enum {
     PROC_K_CPUINFO,   //CPU 信息
     PROC_K_VERSION,   //内核版本
     PROC_K_UPTIME,    //开机时间
+    PROC_K_STATSYS,   // /proc/stat系统级统计
     PROC_K_MOUNTS,    //挂载表
     PROC_K_SELF,      //指向自己的符号链接
     PROC_K_PIDDIR,    //进程目录
@@ -49,6 +51,8 @@ enum {
     PROC_K_OOM_SCORE,   // /proc/<pid>/oom_score
     PROC_K_FDINFODIR,   //进程fdinfo目录
     PROC_K_FDINFO,      //单个fd的fdinfo文件
+    PROC_K_RANDOMDIR,   // /proc/sys/kernel/random
+    PROC_K_BOOTID,      // /proc/sys/kernel/random/boot_id
 };
 
 //每个proc inode的私有信息
@@ -64,16 +68,18 @@ typedef struct proc_inode_info {
 //inode号
 #define PROC_INO_ROOT        1ULL
 #define PROC_INO_FIXED(k)    ((uint64_t)(2 + (k)))
-#define PROC_INO_PID(p)      ((uint64_t)((uint64_t)(p) * 16 + 8))
-#define PROC_INO_PIDFILE(p,k)((uint64_t)((uint64_t)(p) * 16 + 8 + (k)))
-#define PROC_INO_FDDIR(p)    ((uint64_t)((uint64_t)(p) * 16 + 23))
-#define PROC_INO_FDLINK(p,f) ((uint64_t)(0x10000000ULL + (uint64_t)(p) * 1024 + (uint64_t)(f)))
-#define PROC_INO_FDINFODIR(p) ((uint64_t)((uint64_t)(p) * 16 + 24))
-#define PROC_INO_FDINFO(p,f)  ((uint64_t)(0x20000000ULL + (uint64_t)(p) * 1024 + (uint64_t)(f)))
-#define PROC_INO_SYSDIR      ((uint64_t)0x20000001ULL)
-#define PROC_INO_SYSKERNELDIR ((uint64_t)0x20000002ULL)
-#define PROC_INO_SYSFSDIR    ((uint64_t)0x20000003ULL)
-#define PROC_INO_SYSCTL(i)   ((uint64_t)(0x20000100ULL + (uint64_t)(i)))
+#define PROC_INO_PID(p)      ((uint64_t)((uint64_t)(p) * 64 + 1024))
+#define PROC_INO_PIDFILE(p,k)((uint64_t)(PROC_INO_PID(p) + 1 + (k)))
+#define PROC_INO_FDDIR(p)    ((uint64_t)(PROC_INO_PID(p) + 32))
+#define PROC_INO_FDLINK(p,f) ((uint64_t)(0x100000000ULL + (uint64_t)(p) * 1024 + (uint64_t)(f)))
+#define PROC_INO_FDINFODIR(p) ((uint64_t)(PROC_INO_PID(p) + 33))
+#define PROC_INO_FDINFO(p,f)  ((uint64_t)(0x200000000ULL + (uint64_t)(p) * 1024 + (uint64_t)(f)))
+#define PROC_INO_SYSDIR      ((uint64_t)0x300000001ULL)
+#define PROC_INO_SYSKERNELDIR ((uint64_t)0x300000002ULL)
+#define PROC_INO_SYSFSDIR    ((uint64_t)0x300000003ULL)
+#define PROC_INO_SYSCTL(i)   ((uint64_t)(0x300000100ULL + (uint64_t)(i)))
+#define PROC_INO_RANDOMDIR  ((uint64_t)0x300000004ULL)
+#define PROC_INO_BOOTID     ((uint64_t)0x300000005ULL)
 
 // /proc/sys下的可读写参数
 typedef struct proc_sysctl_desc {
@@ -125,6 +131,7 @@ static const struct {
     {"cpuinfo",PROC_K_CPUINFO},//CPU信息
     {"version",PROC_K_VERSION},//内核版本
     {"uptime",PROC_K_UPTIME},//开机时间
+    {"stat",PROC_K_STATSYS},//系统统计
     {"mounts",PROC_K_MOUNTS},//挂载表
     {"mountinfo",PROC_K_MOUNTINFO},//详细挂载表
     {"cmdline",PROC_K_CMDLINE_ROOT},//内核命令行
@@ -206,7 +213,7 @@ static struct inode *proc_iget(struct super_block *sb, uint64_t ino, uint32_t ki
     inode->i_nlink = 1;
     inode->i_fop = &g_proc_file_fops;
     //根目录或或进程目录，设置为目录
-    if(kind == PROC_K_ROOT || kind == PROC_K_PIDDIR || kind == PROC_K_FDDIR || kind == PROC_K_FDINFODIR || kind == PROC_K_SYSDIR || kind == PROC_K_SYSKERNELDIR || kind == PROC_K_SYSFSDIR){
+    if(kind == PROC_K_ROOT || kind == PROC_K_PIDDIR || kind == PROC_K_FDDIR || kind == PROC_K_FDINFODIR || kind == PROC_K_SYSDIR || kind == PROC_K_SYSKERNELDIR || kind == PROC_K_SYSFSDIR || kind == PROC_K_RANDOMDIR){
         inode->i_mode = (uint16_t)(S_IFDIR | 0555);
         inode->i_nlink = 2;
         inode->i_op = &g_proc_dir_iops;
@@ -272,6 +279,36 @@ static int proc_gen_uptime(char *out, int cap){
     uint64_t sec  = ticks / OS_TICK_HZ;
     uint64_t frac = (ticks % OS_TICK_HZ) * 100 / OS_TICK_HZ;
     return sprintf(out, "%lu.%02lu %lu.%02lu\n",(unsigned long)sec,(unsigned long)frac,(unsigned long)sec,(unsigned long)frac);
+}
+
+//统计进程数
+static int proc_count_task(task_struct *t, void *ctx){
+    if(!t || t->pid <= 0)return 0;
+    (*(int*)ctx) ++;
+    return 0;
+}
+
+static int proc_gen_stat_sys(char *out, int cap){
+    uint64_t ticks = SYSTEM_TimerTicks;
+    uint64_t sec   = ticks / OS_TICK_HZ;
+    uint64_t now   = rtc_get_epoch();
+    uint64_t btime = (now > sec) ? (now - sec) : now;//开机时刻
+    uint64_t cs    = ticks * 100 / OS_TICK_HZ;//时钟滴答转百分之一秒
+    int ntask = 0;
+    TaskForEach(proc_count_task, &ntask);
+    return sprintf(out,
+        "cpu  %lu %lu %lu %lu 0 0 0 0 0 0\n"
+        "cpu0 %lu %lu %lu %lu 0 0 0 0 0 0\n"
+        "intr 0\n"
+        "ctxt 0\n"
+        "btime %lu\n"
+        "processes %d\n"
+        "procs_running 1\n"
+        "procs_blocked 0\n"
+        "softirq 0 0 0 0 0 0 0 0 0 0\n",
+        (unsigned long)(cs / 2), (unsigned long)(cs / 2), (unsigned long)(cs / 2), (unsigned long)(cs * 8),
+        (unsigned long)(cs / 2), (unsigned long)(cs / 2), (unsigned long)(cs / 2), (unsigned long)(cs * 8),
+        (unsigned long)btime, ntask);
 }
 
 //挂载表
@@ -516,13 +553,34 @@ static int proc_gen_sysctl(char *out, int cap, uint32_t idx){
     }
 }
 
+static void proc_boot_id_str(char *out){
+    static uint64_t g_boot[2] = {0, 0};
+    if(!g_boot[0] && !g_boot[1]){
+        uint64_t a = rtc_get_epoch();
+        uint64_t b = (uint64_t)SYSTEM_TimerTicks;
+        uint64_t x = a * 6364136223846793005ULL + b;
+        uint64_t y = b * 1442695040888963407ULL + a;
+        g_boot[0] = x ^ (x >> 33) ^ 0x9e3779b97f4a7c15ULL;
+        g_boot[1] = y ^ (y << 31) ^ 0xbf58476d1ce4e5b9ULL;
+        if(!g_boot[0] && !g_boot[1])g_boot[0] = 1;
+    }
+    sprintf(out, "%08x-%04x-%04x-%04x-%012llx\n",
+            (unsigned)(g_boot[0] >> 32),
+            (unsigned)((g_boot[0] >> 16) & 0xFFFFu),
+            (unsigned)(g_boot[0] & 0xFFFFu),
+            (unsigned)((g_boot[1] >> 48) & 0xFFFFu),
+            (unsigned long long)(g_boot[1] & 0xFFFFFFFFFFFFULL));
+}
+
 //按种类生成内容
 static int proc_gen(char *out, int cap, const proc_inode_info_t *ii){
     switch(ii->kind){
+        case PROC_K_BOOTID: proc_boot_id_str(out); return (int)strlen(out);
         case PROC_K_MEMINFO: return proc_gen_meminfo(out, cap);
         case PROC_K_CPUINFO: return proc_gen_cpuinfo(out, cap);
         case PROC_K_VERSION: return proc_gen_version(out, cap);
         case PROC_K_UPTIME:  return proc_gen_uptime(out, cap);
+        case PROC_K_STATSYS: return proc_gen_stat_sys(out, cap);
         case PROC_K_MOUNTS:  return proc_gen_mounts(out, cap);
         case PROC_K_MOUNTINFO: return proc_gen_mountinfo(out, cap);
         case PROC_K_CMDLINE_ROOT: return proc_gen_cmdline_root(out, cap);
@@ -647,12 +705,17 @@ static struct dentry *proc_lookup(struct inode *dir, struct dentry *dentry, unsi
         if(len == 6 && memcmp(name, "kernel", 6) == 0)return proc_add(dir, dentry, PROC_INO_SYSKERNELDIR, PROC_K_SYSKERNELDIR, 0, 0);
         if(len == 2 && memcmp(name, "fs", 2) == 0)return proc_add(dir, dentry, PROC_INO_SYSFSDIR, PROC_K_SYSFSDIR, 0, 0);
     }else if(di->kind == PROC_K_SYSKERNELDIR || di->kind == PROC_K_SYSFSDIR){
+        if(di->kind == PROC_K_SYSKERNELDIR && len == 6 && memcmp(name, "random", 6) == 0)
+            return proc_add(dir, dentry, PROC_INO_RANDOMDIR, PROC_K_RANDOMDIR, 0, 0);
         uint32_t want = (di->kind == PROC_K_SYSFSDIR) ? PSYS_DIR_FS : PSYS_DIR_KERNEL;
         for(int i = 0;i < PROC_NSYSCTL;i ++){
             if(g_proc_sysctls[i].dir != want)continue;
             if((strlen(g_proc_sysctls[i].name) == len) && (memcmp(g_proc_sysctls[i].name, name, len) == 0))
                 return proc_add(dir, dentry, PROC_INO_SYSCTL(i), PROC_K_SYSCTL, 0, (uint32_t)i);
         }
+    }else if(di->kind == PROC_K_RANDOMDIR){
+        if(len == 7 && memcmp(name, "boot_id", 7) == 0)
+            return proc_add(dir, dentry, PROC_INO_BOOTID, PROC_K_BOOTID, 0, 0);
     //fd目录下的描述符
     }else if(di->kind == PROC_K_FDDIR){
         task_struct *t = TaskFind((pid_t)di->pid);
@@ -704,11 +767,14 @@ static int proc_iterate(struct file *f,void *ctx,int (*emit)(void *ctx,const cha
         emit(ctx, "kernel", 6, PROC_INO_SYSKERNELDIR, (int)S_IFDIR, 0);
         emit(ctx, "fs", 2, PROC_INO_SYSFSDIR, (int)S_IFDIR, 1);
     }else if(ii->kind == PROC_K_SYSKERNELDIR || ii->kind == PROC_K_SYSFSDIR){
+        if(ii->kind == PROC_K_SYSKERNELDIR)emit(ctx, "random", 6, PROC_INO_RANDOMDIR, (int)S_IFDIR, 0);
         uint32_t want = (ii->kind == PROC_K_SYSFSDIR) ? PSYS_DIR_FS : PSYS_DIR_KERNEL;
         for(int i = 0;i < PROC_NSYSCTL;i ++){
             if(g_proc_sysctls[i].dir != want)continue;
             emit(ctx, g_proc_sysctls[i].name, (int)strlen(g_proc_sysctls[i].name),PROC_INO_SYSCTL(i), (int)S_IFREG, off ++);
         }
+    }else if(ii->kind == PROC_K_RANDOMDIR){
+        emit(ctx, "boot_id", 7, PROC_INO_BOOTID, (int)S_IFREG, 0);
     }else if(ii->kind == PROC_K_FDDIR){
         task_struct *t = TaskFind((pid_t)ii->pid);
         if(t){

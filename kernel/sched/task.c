@@ -7,6 +7,9 @@
  */
 #include <task.h>
 #include <signals.h>
+#include <anon.h>
+#include <pipe.h>
+#include <fs.h>
 #include <mm/pmm.h>
 #include <idt.h>
 #include <irq.h>
@@ -303,6 +306,13 @@ void TaskKill(task_struct* t){
     cli();
     TaskListRemove(t);//从就绪队列移除
     if(list_has_node(&t->wait_node))list_del(&t->wait_node);
+    for(int i = 0; i < MAX_FD; i++){
+        if(!t->files[i].used)continue;
+        if(t->files[i].anon)AnonPut(t->files[i].anon);
+        else if(t->files[i].pipe)pipeCloseEnd((struct pipe*)t->files[i].pipe, (t->files[i].flags & O_ACCMODE) == O_WRONLY);
+        else FsClose(&t->files[i]);
+        memset(&t->files[i], 0, sizeof(fs_file_t));
+    }
     if(t->kernel_stack)Pmm_Free((void*)VIRT_TO_PHYS((uintptr_t)t->kernel_stack),t->stack_size / 4096);
     if(t->mm){ mmput(t->mm); t->mm = NULL; }//释放用户地址空间
     //还回工作目录

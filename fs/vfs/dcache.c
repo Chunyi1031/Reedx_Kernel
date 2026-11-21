@@ -25,6 +25,7 @@ static uint64_t g_st_alloc,g_st_free,g_st_hit,g_st_miss;
 
 #define d_entry(node) ((struct dentry*)((uintptr_t)(node) - __builtin_offsetof(struct dentry, d_hash)))
 #define lru_entry(node) ((struct dentry*)((uintptr_t)(node) - __builtin_offsetof(struct dentry, d_lru)))
+#define child_entry(node) ((struct dentry*)((uintptr_t)(node) - __builtin_offsetof(struct dentry, d_child)))
 
 static inline void l_add_tail(struct list_node *n, struct list_node *head){
     n->prev = head->prev;
@@ -96,6 +97,7 @@ struct dentry *d_alloc(struct dentry *parent, const char *name){
     d->d_subdirs.next = &d->d_subdirs;
     d->d_child.prev = d->d_child.next = NULL;
     d->d_alias.prev = d->d_alias.next = NULL;
+    d->d_fsnode.prev = d->d_fsnode.next = NULL;
     d->d_hash.prev  = d->d_hash.next  = NULL;
     d->d_lru.prev   = d->d_lru.next   = NULL;
     //挂进父目录的子链
@@ -133,6 +135,53 @@ struct dentry *d_lookup(struct dentry *parent, const char *name){
     g_st_miss ++;
     spin_unlock_irqrestore(&g_dc_lock, flags);
     return NULL;
+}
+
+struct dentry *d_lookup_subdirs(struct dentry *parent, const char *name){
+    if(!parent || !name || !*name)return NULL;
+    uint32_t len = (uint32_t)strlen(name);
+    if(len > NAMELEN_MAX)return NULL;
+    uint64_t flags;
+    struct dentry *hit = NULL;
+    spin_lock_irqsave(&g_dc_lock, flags);
+    for(struct list_node *n = parent->d_subdirs.next;n != &parent->d_subdirs;n = n->next){
+        struct dentry *d = child_entry(n);
+        if(!d->d_inode)continue;
+        if(d->d_name_len != len)continue;
+        if(memcmp(d->d_name, name, len))continue;
+        d->d_count ++;
+        if(d->d_lru.next)l_del(&d->d_lru);
+        hit = d;
+        break;
+    }
+    spin_unlock_irqrestore(&g_dc_lock, flags);
+    return hit;
+}
+
+struct dentry *d_lookup_by_inode(struct inode *dir_inode, const char *name){
+    if(!dir_inode || !name || !*name)return NULL;
+    uint32_t len = (uint32_t)strlen(name);
+    if(len > NAMELEN_MAX)return NULL;
+    dc_init();
+    uint64_t flags;
+    struct dentry *hit = NULL;
+    spin_lock_irqsave(&g_dc_lock, flags);
+    for(uint32_t i = 0;i < DCACHE_BUCKETS && !hit;i ++){
+        struct list_node *head = &g_d_hash[i];
+        for(struct list_node *n = head->next;n != head;n = n->next){
+            struct dentry *d = d_entry(n);
+            if(!d->d_inode)continue;
+            if(d->d_name_len != len)continue;
+            if(memcmp(d->d_name, name, len))continue;
+            if(!d->d_parent || d->d_parent->d_inode != dir_inode)continue;
+            d->d_count ++;
+            if(d->d_lru.next)l_del(&d->d_lru);
+            hit = d;
+            break;
+        }
+    }
+    spin_unlock_irqrestore(&g_dc_lock, flags);
+    return hit;
 }
 
 //把 dentry 与 inode 绑定并放进哈希(d_inode==NULL 就是负缓存)
@@ -218,6 +267,7 @@ static void dc_shrink(void){
             if(d->d_mounted)continue;
             if(d->d_subdirs.next != &d->d_subdirs)continue;
             if(d->d_alias.next)continue;
+            if(d->d_fsnode.next)continue;
             victim = d;
             break;
         }

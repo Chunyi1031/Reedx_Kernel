@@ -11,6 +11,8 @@
 #include <boot.h>
 #include <print.h>
 #include <task.h>
+#include <fs.h>
+#include <vfs.h>
 
 void InitKernelMapping() {
     //遍历所有物理内存描述符，逐页映射
@@ -147,6 +149,111 @@ static inline _Bool list_has_node(struct list_node *node) {
 #define list_for_each_entry_safe(pos, tmp, head, member) \
     for(pos = container_of((head)->next, typeof(*pos), member), tmp = container_of(pos->member.next, typeof(*tmp), member); &pos->member != (head); pos = tmp, tmp = container_of(tmp->member.next, typeof(*tmp), member))
 
+
+//按已有打开描述再开一份
+vmm_file_t *vmm_file_open(struct fs_file *src){
+    if(!src || !src->dentry || !src->dentry->d_inode)return NULL;
+    vmm_file_t *vf = (vmm_file_t*)Pmm_MallocVirt(1);
+    if(!vf)return NULL;
+    memset(vf, 0, PAGE_SIZE);
+    struct fs_file *ff = (struct fs_file*)((char*)vf + 64);
+    int oflags = O_RDONLY;
+    if((src->flags & O_ACCMODE) != O_RDONLY)oflags = O_RDWR;
+    if(FsOpenDentry(src->dentry, src->mnt, oflags, ff)){
+        Pmm_Free((void*)VIRT_TO_PHYS((uintptr_t)vf), 1);
+        return NULL;
+    }
+    vf->refs = 1;
+    vf->ff = ff;
+    return vf;
+}
+
+vmm_file_t *vmm_file_get(vmm_file_t *vf){
+    if(vf)vf->refs++;
+    return vf;
+}
+
+void vmm_file_put(vmm_file_t *vf){
+    if(!vf)return;
+    if(--vf->refs > 0)return;
+    //释放文件映射的打开描述
+    if(vf->ff && vf->ff->f){
+        FilePut(vf->ff->f);
+        vf->ff->f = NULL;
+        vf->ff->used = false;
+    }
+    Pmm_Free((void*)VIRT_TO_PHYS((uintptr_t)vf), 1);
+}
+
+//把文件里对应的那一页读进物理页
+int vmm_file_fill_page(vm_area_t *vma, uintptr_t page_va, uintptr_t kpage){
+    if(!vma || !vma->vm_file || !vma->vm_file->ff || !kpage)return -1;
+    struct fs_file *ff = vma->vm_file->ff;
+    //计算偏移
+    uint64_t fsz = (ff->inode ? ff->inode->i_size : 0);
+    uint64_t off = (vma->vm_pgoff + (page_va - vma->vm_start) / PAGE_SIZE) * PAGE_SIZE;
+    if(off >= fsz)return 0;
+    //计算要读的字节数，最多读一页
+    uint64_t want = fsz - off;
+    if(want > PAGE_SIZE)want = PAGE_SIZE;
+    char *dst = (char*)PHYS_TO_VIRT(kpage);
+    FsSeek(ff,(int64_t)off,SEEK_SET);//移动文件指针
+    //读取
+    uint64_t got = 0;
+    while(got < want){
+        uint64_t n = FsRead(ff, dst + got, want - got);
+        if(!n)break;
+        got += n;
+    }
+    return 0;
+}
+
+void vmm_file_writeback(mm_struct *mm, vm_area_t *vma, uintptr_t from, uintptr_t to){
+    if(!mm || !mm->pgd || !vma || !vma->vm_file)return;
+    if((vma->vm_flags & (VM_SHARED | VM_WRITE)) != (VM_SHARED | VM_WRITE))return;
+    struct fs_file *ff = vma->vm_file->ff;
+    if(!ff)return;
+    if(from < vma->vm_start)from = vma->vm_start;
+    if(to > vma->vm_end)to = vma->vm_end;
+    if(from >= to)return;
+    uint64_t fsz = (ff->inode ? ff->inode->i_size : 0);
+    for(uintptr_t va = from & PAGE_MASK; va < to; va += PAGE_SIZE){
+        uint64_t *pte = (uint64_t*)get_pte((uintptr_t)mm->pgd, va, 0, 0);
+        if(!pte || !pte_is_present(*pte))continue;
+        uintptr_t pa = pte_get_paddr(*pte);
+        if(!pa)continue;
+        uint64_t off = (vma->vm_pgoff + (va - vma->vm_start) / PAGE_SIZE) * PAGE_SIZE;
+        uint64_t want;
+        if(off < fsz){
+            want = fsz - off;
+            if(want > PAGE_SIZE)want = PAGE_SIZE;
+        }else{
+            want = PAGE_SIZE;
+        }
+        FsSeek(ff, (int64_t)off, SEEK_SET);
+        FsWrite(ff, (void*)PHYS_TO_VIRT(pa), want);
+    }
+}
+
+void vmm_sync_file(mm_struct *mm, struct fs_file *ff){
+    if(!mm || !ff || !ff->inode)return;
+    vm_area_t *vma;
+    list_for_each_entry(vma, &mm->mmap, vm_list){
+        if(!vma->vm_file || !vma->vm_file->ff)continue;
+        if(vma->vm_file->ff->inode != ff->inode)continue;
+        vmm_file_writeback(mm, vma, vma->vm_start, vma->vm_end);
+    }
+}
+
+void vmm_msync(mm_struct *mm, uintptr_t start, uintptr_t end){
+    if(!mm || start >= end)return;
+    vm_area_t *vma;
+    list_for_each_entry(vma, &mm->mmap, vm_list){
+        if(vma->vm_end <= start || vma->vm_start >= end)continue;
+        vmm_file_writeback(mm, vma, start, end);
+    }
+}
+
 mm_struct* vmm_create_address_space(void){
     uintptr_t mms_phys = (uintptr_t)Pmm_Malloc(1);
     if(!mms_phys)return NULL;
@@ -240,6 +347,8 @@ static void vmm_free_user_pagetable(uint64_t table_phys, int level) {
     Pmm_Free((void*)table_phys, 1);
 }
 
+static _Bool mm_vma_list_sane(mm_struct *mm);
+
 void vmm_destroy_address_space(mm_struct *mm){
     if (!mm) return;
     if (!Pmm_PhysAllocated(VIRT_TO_PHYS(mm))) {
@@ -251,6 +360,20 @@ void vmm_destroy_address_space(mm_struct *mm){
             printk(PRINTK_ERR"vmm: bogus pgd %llx", (uint64_t)mm->pgd);
             mm->pgd = NULL;
         }
+    }
+    //销毁前先把文件映射的脏页写回,再回收VMA
+    if(mm->pgd && mm_vma_list_sane(mm)){
+        vm_area_t *vma, *tmp;
+        list_for_each_entry_safe(vma, tmp, &mm->mmap, vm_list){
+            if(vma->vm_file)vmm_file_writeback(mm, vma, vma->vm_start, vma->vm_end);
+            list_del(&vma->vm_list);
+            if(vma->vm_file)vmm_file_put(vma->vm_file);
+            Pmm_Free((void*)VIRT_TO_PHYS((uintptr_t)vma), 1);
+        }
+        mm->mmap.next = &mm->mmap;
+        mm->mmap.prev = &mm->mmap;
+        mm->mmap_cache = NULL;
+        mm->total_vm = 0;
     }
     if(mm->pgd) {
         uintptr_t *pml4 = (uintptr_t*)PHYS_TO_VIRT(mm->pgd);
@@ -297,7 +420,7 @@ static void vmm_clone_pagetable(uintptr_t src_table, uintptr_t dst_table, int le
             uintptr_t *new_child_virt = (uintptr_t*)PHYS_TO_VIRT(new_child_phys);
             memset(new_child_virt, 0, PAGE_SIZE);
             vmm_clone_pagetable(child_phys, new_child_phys, level + 1);
-            dst_virt[i] = new_child_phys | (flags & ~PTE_WRITABLE) | PTE_COW;
+            dst_virt[i] = new_child_phys | (flags & (PTE_PRESENT | PTE_WRITABLE | PTE_USER));
         } else {
             Pmm_RefInc((void*)child_phys);//父子共享叶子页,引用计数+1
             src_virt[i] = child_phys | (flags & ~PTE_WRITABLE) | PTE_COW;
@@ -369,6 +492,7 @@ static vm_area_t* vma_clone(vm_area_t *src_vma, mm_struct *dst_mm) {
     vm_area_t *dst_vma = (vm_area_t*)PHYS_TO_VIRT(vma_paddr);
     memcpy(dst_vma, src_vma, sizeof(vm_area_t));
     dst_vma->vm_mm = dst_mm;//更新VMA的mm指向
+    if(dst_vma->vm_file)vmm_file_get(dst_vma->vm_file);//父子共用同一份打开描述
     //重置链表节点
     dst_vma->vm_list.prev = NULL;
     dst_vma->vm_list.next = NULL;
@@ -412,7 +536,7 @@ mm_struct* vmm_clone_address_space(mm_struct *src_mm){
         uintptr_t *new_pdpt_virt = (uintptr_t*)PHYS_TO_VIRT(new_pdpt_phys);
         memset(new_pdpt_virt, 0, PAGE_SIZE);
         vmm_clone_pagetable(child_phys, new_pdpt_phys, 1);//递归克隆
-        dst_pml4[i] = new_pdpt_phys | (flags & ~PTE_WRITABLE) | PTE_COW;//设置COW标志
+        dst_pml4[i] = new_pdpt_phys | (flags & (PTE_PRESENT | PTE_WRITABLE | PTE_USER));
     }
     //复制父进程的元数据
     dst_mm->start_code = src_mm->start_code;
@@ -558,6 +682,15 @@ int vmm_munmap(mm_struct *mm, uintptr_t vaddr, uint64_t length){
     uintptr_t start = vaddr & PAGE_MASK;
     uintptr_t end = (vaddr + length + PAGE_SIZE - 1) & PAGE_MASK;
     uint64_t pages = (end - start) / PAGE_SIZE;
+    _Bool sane = mm_vma_list_sane(mm);
+    //拆掉之前先把这一段的文件映射脏页写回
+    if(sane){
+        vm_area_t *w;
+        list_for_each_entry(w, &mm->mmap, vm_list){
+            if(w->vm_end <= start || w->vm_start >= end)continue;
+            if(w->vm_file)vmm_file_writeback(mm,w,start,end);
+        }
+    }
     //解除映射并释放物理页
     for(uint64_t i = 0; i < pages; i++){
         uintptr_t va = start + i * PAGE_SIZE;
@@ -570,19 +703,26 @@ int vmm_munmap(mm_struct *mm, uintptr_t vaddr, uint64_t length){
         }
     }
     //拆分/删除覆盖该范围的VMA
-    if(!mm_vma_list_sane(mm))return -1;//链表已损坏, 不再遍历
+    if(!sane)return -1;//链表已损坏,不再遍历
     vm_area_t *vma, *tmp;
     list_for_each_entry_safe(vma, tmp, &mm->mmap, vm_list) {
         if (vma->vm_end <= start || vma->vm_start >= end)continue;
+        uintptr_t vstart = vma->vm_start;
         //如果完全包含，删除整个VMA
         if (vma->vm_start >= start && vma->vm_end <= end) {
             list_del(&vma->vm_list);
             mm->total_vm -= vma->vm_page_count;
+            if(vma->vm_file)vmm_file_put(vma->vm_file);
             Pmm_Free((void*)VIRT_TO_PHYS((uintptr_t)vma), 1);
         //VMA完全包含munmap范围，拆成左右两段
         }else if(vma->vm_start < start && vma->vm_end > end){
             vm_area_t *right = vma_create(mm, end, vma->vm_end, vma->vm_flags);
             if(!right)return -1;
+            //右半段要接着共享同一份文件描述,页偏移跟着右移
+            if(vma->vm_file){
+                right->vm_file  = vmm_file_get(vma->vm_file);
+                right->vm_pgoff = vma->vm_pgoff + (end - vstart) / PAGE_SIZE;
+            }
             uint64_t removed = (end - start) / PAGE_SIZE;
             vma->vm_end = start;
             vma->vm_page_count = (start - vma->vm_start) / PAGE_SIZE;
@@ -600,6 +740,7 @@ int vmm_munmap(mm_struct *mm, uintptr_t vaddr, uint64_t length){
             vma->vm_start = end;
             vma->vm_page_count = (vma->vm_end - end) / PAGE_SIZE;
             mm->total_vm -= orig - vma->vm_page_count;
+            if(vma->vm_file)vma->vm_pgoff += (end - vstart) / PAGE_SIZE;
         }
     }
     mm->mmap_cache = NULL;
@@ -607,6 +748,10 @@ int vmm_munmap(mm_struct *mm, uintptr_t vaddr, uint64_t length){
 }
 
 //修改一段用户内存的访问权限
+#define VM_PROT_MASK ((uint64_t)(VM_READ | VM_WRITE | VM_EXEC))
+static inline uint64_t vm_flags_apply(uint64_t old, uint64_t prot){
+    return (old & ~VM_PROT_MASK) | (prot & VM_PROT_MASK);
+}
 int vmm_mprotect(mm_struct *mm, uintptr_t vaddr, uint64_t length, uint64_t prot) {
     if (!mm || !length) return -1;
     uintptr_t start = vaddr & PAGE_MASK;
@@ -628,25 +773,38 @@ int vmm_mprotect(mm_struct *mm, uintptr_t vaddr, uint64_t length, uint64_t prot)
     }
     //拆分/更新VMA
     vm_area_t *vma, *tmp;
+    mm->mmap_cache = NULL;
     list_for_each_entry_safe(vma, tmp, &mm->mmap, vm_list) {
         if (vma->vm_end <= start || vma->vm_start >= end) continue;//无重叠
+        uintptr_t vstart = vma->vm_start;
+        if (!(prot & VM_WRITE) && (vma->vm_flags & VM_WRITE) && vma->vm_file)vmm_file_writeback(mm, vma, start, end);//去掉写权限前先把脏页写回
         if (vma->vm_start >= start && vma->vm_end <= end) {
             //完全包含: 整个VMA改权限
-            vma->vm_flags = prot;
+            vma->vm_flags = vm_flags_apply(vma->vm_flags, prot);
         } else if (vma->vm_start < start && vma->vm_end > end) {
             //VMA完全包含mprotect范围: 拆成3段
             uint64_t old = vma->vm_flags;
-            vm_area_t *mid = vma_create(mm, start, end, prot);
+            vm_area_t *mid = vma_create(mm, start, end, vm_flags_apply(old, prot));
             vm_area_t *right = vma_create(mm, end, vma->vm_end, old);
             if (!mid || !right) return -1;
+            if(vma->vm_file){
+                mid->vm_file    = vmm_file_get(vma->vm_file);
+                mid->vm_pgoff   = vma->vm_pgoff + (start - vstart) / PAGE_SIZE;
+                right->vm_file  = vmm_file_get(vma->vm_file);
+                right->vm_pgoff = vma->vm_pgoff + (end - vstart) / PAGE_SIZE;
+            }
             vma->vm_end = start;//左段保留原flags
             vma_insert(mm, mid);
             vma_insert(mm, right);
         } else if (vma->vm_start < start) {
             //右重叠
             uint64_t old = vma->vm_flags;
-            vm_area_t *right = vma_create(mm, start, vma->vm_end, prot);
+            vm_area_t *right = vma_create(mm, start, vma->vm_end, vm_flags_apply(old, prot));
             if (!right) return -1;
+            if (vma->vm_file) {
+                right->vm_file  = vmm_file_get(vma->vm_file);
+                right->vm_pgoff = vma->vm_pgoff + (start - vstart) / PAGE_SIZE;
+            }
             vma->vm_end = start;
             vma_insert(mm, right);
         } else {
@@ -654,8 +812,12 @@ int vmm_mprotect(mm_struct *mm, uintptr_t vaddr, uint64_t length, uint64_t prot)
             uint64_t old = vma->vm_flags;
             vm_area_t *right = vma_create(mm, end, vma->vm_end, old);
             if (!right) return -1;
+            if (vma->vm_file) {
+                right->vm_file  = vmm_file_get(vma->vm_file);
+                right->vm_pgoff = vma->vm_pgoff + (end - vstart) / PAGE_SIZE;
+            }
             vma->vm_end = end;
-            vma->vm_flags = prot;
+            vma->vm_flags = vm_flags_apply(vma->vm_flags, prot);
             vma_insert(mm, right);
         }
     }

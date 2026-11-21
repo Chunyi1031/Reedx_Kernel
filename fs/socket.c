@@ -99,7 +99,7 @@ typedef struct sk_dgram {
 } sk_dgram_t;
 
 #define SK_DGRAM_MAXLEN 1024//单条数据报最大负载
-#define SK_DGRAM_QUEUE  32  //队列深度
+#define SK_DGRAM_QUEUE  512 //队列深度
 
 static uint32_t sk_free(const ksocket_t *s){
     return SKBUF_SIZE - s->rc;
@@ -124,6 +124,7 @@ static short sk_poll(anon_obj_t *o, short want){
     (void)want;
     ksocket_t *s = (ksocket_t*)o;
     short rv = 0;
+    if(s->listening && (s->npending > 0))rv |= FSPOLL_IN;
     if(s->dgram_count > 0)rv |= FSPOLL_IN;
     //数据报socket对端关闭不算可读
     if(s->rc > 0)rv |= FSPOLL_IN;
@@ -142,7 +143,7 @@ static int sk_dgram_push_anc(ksocket_t *dst, const char *buf, uint32_t len, cons
     }
     if(dst->dgram_count >= SK_DGRAM_QUEUE){
         if(anc)sk_anc_free(anc);
-        return -ENOBUFS;
+        return -EAGAIN;
     }
     if(len > SK_DGRAM_MAXLEN)len = SK_DGRAM_MAXLEN;
     sk_dgram_t *d = (sk_dgram_t*)Pmm_MallocVirt(1);
@@ -304,6 +305,18 @@ static int64_t sk_read(anon_obj_t *o, char *buf, uint64_t len){
     }
 }
 
+static sk_anc_t *sk_make_cred(ksocket_t *dst){
+    if(!dst || !dst->passcred)return NULL;
+    sk_anc_t *a = (sk_anc_t*)Pmm_MallocVirt(1);
+    if(!a)return NULL;
+    memset(a, 0, PAGE_SIZE);
+    a->has_cred = true;
+    a->pid = current_task ? current_task->pid : 0;
+    a->uid = current_task ? current_task->cred.euid : 0;
+    a->gid = current_task ? current_task->cred.egid : 0;
+    return a;
+}
+
 //写
 static int64_t sk_write(anon_obj_t *o, const char *buf, uint64_t len){
     ksocket_t *s = (ksocket_t*)o;
@@ -313,9 +326,11 @@ static int64_t sk_write(anon_obj_t *o, const char *buf, uint64_t len){
         ksocket_t *dst = s->peer;
         if(!dst && s->state == SS_CONNECTED && s->path[0])dst = sk_find_named(s->path);
         if(!dst)return (int64_t)(len > SK_DGRAM_MAXLEN ? SK_DGRAM_MAXLEN : len);
-        int r = sk_dgram_push(dst, buf, (uint32_t)(len > SK_DGRAM_MAXLEN ? SK_DGRAM_MAXLEN : len), s->path);
+        uint32_t dn = (uint32_t)(len > SK_DGRAM_MAXLEN ? SK_DGRAM_MAXLEN : len);
+        sk_anc_t *a = sk_make_cred(dst);
+        int r = sk_dgram_push_anc(dst, buf, dn, s->path, a);
         if(r)return r;
-        return (int64_t)(len > SK_DGRAM_MAXLEN ? SK_DGRAM_MAXLEN : len);
+        return (int64_t)dn;
     }
     if(s->shut_rd || s->peer_eof || !s->peer)return -EPIPE;
     int64_t total = 0;
@@ -518,11 +533,16 @@ int SockConnect(int fd, const char *path){
     if(!c)return -ENOTSOCK;
     if(!path || !path[0])return -EINVAL;
     if(c->type == SOCK_DGRAM){
+        ksocket_t *d = sk_find_named(path);
+        if(!d)return -ENOENT;
         int n = (int)strlen(path);
         if(n > SK_NAME_MAX - 1)n = SK_NAME_MAX - 1;
         memcpy(c->path, path, (uint64_t)n);
         c->path[n] = 0;
+        c->peer    = d;
         c->state   = SS_CONNECTED;
+        c->peer_pid = current_task ? current_task->pid : 0;
+        PollWakeAll();
         return 0;
     }
     ksocket_t *l = sk_find_named(path);
@@ -695,7 +715,8 @@ int64_t SockSendTo(int fd, const char *buf, uint64_t len, const char *dst_path){
     ksocket_t *dst = sk_find_named(dst_path);
     if(!dst)return -ENOENT;
     uint32_t n = (uint32_t)(len > SK_DGRAM_MAXLEN ? SK_DGRAM_MAXLEN : len);
-    int r = sk_dgram_push(dst, buf, n, s->path);
+    sk_anc_t *a = sk_make_cred(dst);
+    int r = sk_dgram_push_anc(dst, buf, n, s->path, a);
     if(r)return r;
     return (int64_t)n;
 }
@@ -805,7 +826,6 @@ int64_t SockSendMsg(int fd, const char *buf, uint64_t len, const char *ctl, uint
     ksocket_t *s = (ksocket_t*)SockFromFd(fd);
     if(!s)return -ENOTSOCK;
     sk_anc_t *a = sk_anc_parse(ctl, ctllen);
-    if(!a && ctllen >= sizeof(k_cmsghdr_t))return -EINVAL;//解析失败
     if(s->family == AF_NETLINK){
         if(a)sk_anc_free(a);
         return (int64_t)len;

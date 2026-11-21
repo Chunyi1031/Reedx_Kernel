@@ -28,14 +28,24 @@ void InitKernelMapping();//初始化内核高半映射
 void switch_kernel_stack_to_high(void);//切换内核栈到高半
 void switch_kernel_info_to_high(void);//设置栈信息到高地址
 
+struct fs_file;
+
+//文件映射共用的打开描述
+typedef struct vmm_file {
+    int             refs;//引用计数
+    struct fs_file *ff;  //堆上的fs_file_t
+} vmm_file_t;
+
 //虚拟内存区域（VMA）
 typedef struct vm_area_struct {
     struct list_node vm_list;       //链表节点
     uintptr_t vm_start;             //起始地址（包含）
     uintptr_t vm_end;               //结束地址（不包含）
-    uint64_t vm_flags;              //标志（读/写/执行）
+    uint64_t vm_flags;              //标志（读/写/执行/共享）
     uint64_t vm_page_count;         //覆盖的页数
     struct mm_struct *vm_mm;        //所属的 mm_struct
+    vmm_file_t *vm_file;            //文件映射的打开描述
+    uint64_t vm_pgoff;              //映射在文件里的起始页号
 } vm_area_t;
 
 //任务内存描述符
@@ -104,6 +114,14 @@ uintptr_t vmm_find_gap(mm_struct *mm, uintptr_t hint, uint64_t bytes);//找一�
  * @author DeepSeek V4 Pro
  */
 int vmm_map_user_page(mm_struct *mm, uintptr_t vaddr, uintptr_t paddr, uint64_t flags);
+
+vmm_file_t *vmm_file_open(struct fs_file *src);//按已有打开描述再开一份
+vmm_file_t *vmm_file_get(vmm_file_t *vf);//引用计数加一
+void        vmm_file_put(vmm_file_t *vf);//引用计数减一
+int  vmm_file_fill_page(vm_area_t *vma, uintptr_t page_va, uintptr_t kpage);//从文件把page_va这一页读进物理页kpage
+void vmm_file_writeback(mm_struct *mm, vm_area_t *vma, uintptr_t from, uintptr_t to);//把[from,to)范围内已映射的页写回文件
+void vmm_sync_file(mm_struct *mm, struct fs_file *ff);//把某个文件在所有映射里的脏页写回
+void vmm_msync(mm_struct *mm, uintptr_t start, uintptr_t end);//把[start,end)范围内所有文件映射的脏页写回
 
 /**
  * @brief 取消一段用户内存映射并释放物理页

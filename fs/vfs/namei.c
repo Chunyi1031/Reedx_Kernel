@@ -8,6 +8,7 @@
  */
 #include <vfs.h>
 #include <print.h>
+#include <task.h>
 
 const struct path *VfsRoot(void) __attribute__((weak));
 
@@ -89,14 +90,21 @@ static int walk(const char *path, const struct path *root, const struct path *ro
         if(!cur->d_inode){ dput(cur); return -ENOENT; }
         if((cur->d_inode->i_mode & S_IFMT) != S_IFDIR){ dput(cur); return -ENOTDIR; }
         //进目录，检查x位
-        if(InodePermission(cur->d_inode, MAY_EXEC) || (cur->d_inode->i_op && cur->d_inode->i_op->permission && cur->d_inode->i_op->permission(cur->d_inode, MAY_EXEC))){
-            dput(cur);
-            return -EACCES;
+        {
+            int pr = InodePermission(cur->d_inode, MAY_EXEC);
+            if(!pr && cur->d_inode->i_op && cur->d_inode->i_op->permission)
+                pr = cur->d_inode->i_op->permission(cur->d_inode, MAY_EXEC);
+            if(pr){
+                dput(cur);
+                return -EACCES;
+            }
         }
 
         //先查 dcache, 未命中才问文件系统
         struct dentry *next = d_lookup(cur, name);
         if(!next){
+            next = d_lookup_subdirs(cur, name);
+            if(next)goto got_next;
             next = d_alloc(cur, name);
             if(!next){ dput(cur); return -ENOMEM; }
             if(!cur->d_inode->i_op || !cur->d_inode->i_op->lookup){
@@ -109,7 +117,12 @@ static int walk(const char *path, const struct path *root, const struct path *ro
             if(cur->d_inode->i_op && cur->d_inode->i_op->lookup)
                 cur->d_inode->i_op->lookup(cur->d_inode, next, 0);
         }
+        if(!next->d_inode){
+            struct dentry *hit = d_lookup_subdirs(cur, name);
+            if(hit){ dput(next); next = hit; }
+        }
         if(!next->d_inode){ dput(next); dput(cur); return -ENOENT; }
+got_next:
         //符号链接,读出目标拼上剩余路径,从链接所在目录重新解析
         if((next->d_inode->i_mode & S_IFMT) == S_IFLNK){
             const char *rest = p;

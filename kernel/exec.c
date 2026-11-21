@@ -25,8 +25,8 @@
 #define EXEC_STACK_PREFAULT_PAGES 128  //栈顶
 #define EXEC_MAX_ARGV     128      //最多参数个数
 #define EXEC_MAX_ENVP     128      //最多环境变量个数
-#define EXEC_ARG_MAX      1024     //单个参数/环境变量最大长度
-#define EXEC_TMP_PAGES    16       //参数/环境字符串的临时缓冲页数
+#define EXEC_ARG_MAX      65536    //单个参数/环境变量最大长度
+#define EXEC_TMP_PAGES    256      //参数/环境字符串的临时缓冲页数
 
 #define IA32_FS_BASE 0xC0000100
 
@@ -560,7 +560,36 @@ long sys_execve(long path, long argv, long envp, long a4, long a5, long a6){
     if(!current_task || !current_task->mm)return -ENOSYS;
     char kpath[512];
     if(strncpy_from_user(kpath, (void*)path, (long)sizeof(kpath)) < 0)return -EFAULT;
-    return exec_common(kpath, argv, envp);
+    {
+        const char *p = NULL;
+        if(strncmp(kpath, "/proc/self/fd/", 14) == 0)p = kpath + 14;
+        else if(strncmp(kpath, "/proc/thread-self/fd/", 21) == 0)p = kpath + 21;
+        else if(strncmp(kpath, "/dev/fd/", 8) == 0)p = kpath + 8;
+        else if(strncmp(kpath, "/proc/", 6) == 0){
+            const char *q = kpath + 6, *r = q;
+            while(*r >= '0' && *r <= '9')r ++;
+            if(r != q && strncmp(r, "/fd/", 4) == 0)p = r + 4;
+        }
+        if(p && *p){
+            int fd = 0;
+            const char *s = p;
+            for(; *s; s ++){
+                if(*s < '0' || *s > '9'){ fd = -1; break; }
+                fd = fd * 10 + (*s - '0');
+                if(fd >= MAX_FD){ fd = -1; break; }
+            }
+            if(fd >= 0 && current_task->files[fd].used && current_task->files[fd].dentry){
+                char rp[512];
+                if(dentry_path(current_task->files[fd].dentry, rp, (int)sizeof(rp)) > 0){
+                    int i = 0;
+                    for(; rp[i] && i < (int)sizeof(kpath) - 1; i ++)kpath[i] = rp[i];
+                    kpath[i] = 0;
+                }
+            }
+        }
+    }
+    long er = exec_common(kpath, argv, envp);
+    return er;
 }
 
 /*

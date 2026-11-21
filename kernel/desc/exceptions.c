@@ -237,37 +237,87 @@ static void user_vma_trace(const char *tag, uintptr_t addr){
 		early_printk("  %s=%p not in any VMA\n", tag, (void*)addr);
 }
 
+//把当前进程的VMA表整个打出来)
+static void user_vma_dump(void){
+	if(!current_task || !current_task->mm)return;
+	struct list_node *head = &current_task->mm->mmap;
+	struct list_node *pos = head->next;
+	int n = 0;
+	early_printk("  VMAs:\n");
+	while(pos && pos != head && n < 40){
+		vm_area_t *v = (vm_area_t*)pos;
+		early_printk("   %p-%p f=%X %s\n", (void*)v->vm_start, (void*)v->vm_end,
+		             (int)v->vm_flags, v->vm_file ? "file" : "anon");
+		pos = pos->next;
+		n++;
+	}
+}
+
+static void user_pt_walk(uintptr_t va){
+	if(!current_task || !current_task->mm || !current_task->mm->pgd)return;
+	uint64_t *tbl = (uint64_t*)PHYS_TO_VIRT((uintptr_t)current_task->mm->pgd);
+	early_printk("  PT[%p]:", (void*)va);
+	for(int lvl = 0; lvl < 4 && tbl; lvl ++){
+		if(!Pmm_PhysAllocated((uintptr_t)VIRT_TO_PHYS((uintptr_t)tbl))){
+			early_printk(" L%d=<bad table %p>", lvl, (void*)tbl);
+			break;
+		}
+		int idx = (int)((va >> (39 - lvl * 9)) & 0x1FF);
+		uint64_t e = tbl[idx];
+		early_printk(" L%d=%p", lvl, (void*)e);
+		if(!(e & PTE_PRESENT))break;
+		tbl = (uint64_t*)PHYS_TO_VIRT(pte_get_paddr(e));
+	}
+	early_printk("\n");
+}
+
 static void user_fault_report(const char *what, exc_frame_t *f, uint64_t error_code,
                               _Bool have_cr2, uintptr_t cr2){
 	uintptr_t rip = (uintptr_t)f->rip;
 	int pid = current_task ? (int)current_task->pid : -1;
 	const char *comm = (current_task && current_task->name[0]) ? current_task->name : "?";
 	if(have_cr2)
-		early_printk("%s [USER] pid=%d(%s) ec=%X RIP=%p RSP=%p CR2=%p\n",
-		             what, pid, comm, (int)error_code, (void*)rip, (void*)f->rsp, (void*)cr2);
+		early_printk("%s [USER] pid=%d(%s) ec=%X RIP=%p CS=%X RSP=%p CR2=%p\n",
+		             what, pid, comm, (int)error_code, (void*)rip, (int)f->cs, (void*)f->rsp, (void*)cr2);
 	else
-		early_printk("%s [USER] pid=%d(%s) ec=%X RIP=%p RSP=%p\n",
-		             what, pid, comm, (int)error_code, (void*)rip, (void*)f->rsp);
+		early_printk("%s [USER] pid=%d(%s) ec=%X RIP=%p CS=%X RSP=%p\n",
+		             what, pid, comm, (int)error_code, (void*)rip, (int)f->cs, (void*)f->rsp);
 	early_printk("  RAX=%p RBX=%p RCX=%p RDX=%p RSI=%p RDI=%p RBP=%p\n",
 	             (void*)f->rax, (void*)f->rbx, (void*)f->rcx, (void*)f->rdx,
 	             (void*)f->rsi, (void*)f->rdi, (void*)f->rbp);
-	early_printk("  R8=%p R9=%p R10=%p R11=%p R12=%p R13=%p R14=%p R15=%p\n",
-	             (void*)f->r8, (void*)f->r9, (void*)f->r10, (void*)f->r11,
-	             (void*)f->r12, (void*)f->r13, (void*)f->r14, (void*)f->r15);
-	user_vma_trace("RIP", rip);
+	{
+		uint32_t lo = 0, hi = 0;
+		__asm__ volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(0xC0000100));
+		early_printk("  FS_BASE=%p RSP0=%p\n", (void*)(((uint64_t)hi << 32) | lo), (void*)user_kernel_stack_top);
+	}
 	if(have_cr2)user_vma_trace("CR2", cr2);
-	//出错指令的前 16 个字节(拿 objdump 对一下就知道是哪条指令)
+	//出错指令的前16个字节
 	unsigned char ib[16];
 	if(copy_from_user(ib, (void*)rip, 16) == 0){
-		early_printk("  CODE:");
-		for(int i = 0;i < 16;i ++)early_printk(" %X", (int)ib[i]);
-		early_printk("\n");
+		static const char hx[] = "0123456789ABCDEF";
+		char line[16 * 3 + 1];
+		for(int i = 0;i < 16;i ++){
+			line[i * 3 + 0] = hx[(ib[i] >> 4) & 0xF];
+			line[i * 3 + 1] = hx[ib[i] & 0xF];
+			line[i * 3 + 2] = ' ';
+		}
+		line[16 * 3] = 0;
+		early_printk("  CODE: %s\n", line);
 	}
 }
 
 void interrupt_PF(exc_frame_t *f){
 	uint64_t fault_addr = read_cr2();
 	uint64_t error_code = f->errcode;
+	if((error_code & PF_ERR_RSVD) && current_task && current_task->mm && fault_addr < USER_VADDR_MAX){
+		uintptr_t *rp = (uintptr_t*)get_pte((uintptr_t)current_task->mm->pgd, fault_addr & PAGE_MASK, 0, 0);
+		if(rp && ((*rp) & PTE_PRESENT)){
+			uintptr_t pa = pte_get_paddr(*rp);
+			*rp = pa | PTE_PRESENT | PTE_USER | PTE_WRITABLE;
+			set_cr3(get_cr3());
+			return;
+		}
+	}
 	if((error_code & PF_ERR_PRESENT) && !(error_code & PF_ERR_RSVD) && current_task && current_task->mm){
 		uintptr_t *pp = (uintptr_t*)get_pte((uintptr_t)current_task->mm->pgd, fault_addr & PAGE_MASK, 0, 0);
 		if(!pp || !((*pp) & PTE_PRESENT)){
@@ -281,12 +331,13 @@ void interrupt_PF(exc_frame_t *f){
 			}
 		}
 	}
-	if ((error_code & PF_ERR_USER) && !(error_code & PF_ERR_PRESENT) && !(error_code & PF_ERR_RSVD)) {
+	if (!(error_code & PF_ERR_PRESENT) && !(error_code & PF_ERR_RSVD)) {
 		if (current_task && current_task->mm) {
 			vm_area_t *vma = find_vma(current_task->mm, fault_addr);
 			if (vma) {
 				//权限检查
-				if ((error_code & PF_ERR_WRITE) && !(vma->vm_flags & VM_WRITE)) goto pf_error;
+				_Bool priv_file = (vma->vm_file && !(vma->vm_flags & VM_SHARED));
+				if ((error_code & PF_ERR_WRITE) && !(vma->vm_flags & VM_WRITE) && !priv_file) goto pf_error;
 				if ((error_code & PF_ERR_EXEC) && !(vma->vm_flags & VM_EXEC)) goto pf_error;
 				//分配物理页
 				void *paddr = Pmm_Malloc(1);
@@ -295,11 +346,41 @@ void interrupt_PF(exc_frame_t *f){
 				//构造页表项
 				uintptr_t page_vaddr = fault_addr & PAGE_MASK;
 				uint64_t flags = PTE_PRESENT | PTE_USER;
-				if (vma->vm_flags & VM_WRITE) flags |= PTE_WRITABLE;
+				if (vma->vm_file) {
+					//文件映射,真正把文件里这一页读进来
+					if(vmm_file_fill_page(vma, page_vaddr, (uintptr_t)paddr) != 0){
+						Pmm_Free(paddr, 1);
+						goto pf_error;
+					}
+					//共享映射,直接可写
+					if (vma->vm_flags & VM_SHARED){
+						if(vma->vm_flags & VM_WRITE)flags |= PTE_WRITABLE;
+					//私有映射,页先只读并打COW标记,写时复制成匿名页
+					}else if((vma->vm_flags & VM_WRITE) || (priv_file && (error_code & PF_ERR_WRITE))){
+						flags |= PTE_COW;
+					}
+				} else {
+					if (vma->vm_flags & VM_WRITE) flags |= PTE_WRITABLE;
+				}
 				if (!(vma->vm_flags & VM_EXEC) && cpu_nx_enabled) flags |= PTE_NO_EXECUTE;
 				//映射（用户页表 CR3 下安全：页表遍历经高半，不用 get_pte/vmm_map_page）
 				if (vmm_map_user_page(current_task->mm, page_vaddr, (uintptr_t)paddr, flags) != 0) {
 					Pmm_Free(paddr, 1);
+					goto pf_error;
+				}
+				current_task->mm->rss++;
+				return;
+			}
+			//堆区
+			if(current_task->mm && (fault_addr >= current_task->mm->start_brk) &&
+			   (fault_addr < current_task->mm->start_stack)){
+				if(((fault_addr + PAGE_SIZE) & PAGE_MASK) > current_task->mm->brk)current_task->mm->brk = (fault_addr + PAGE_SIZE + PAGE_SIZE - 1) & PAGE_MASK;
+				void *hp = Pmm_Malloc(1);
+				if(!hp)goto pf_error;
+				memset((void*)PHYS_TO_VIRT((uintptr_t)hp), 0, PAGE_SIZE);
+				uint64_t hflags = PTE_PRESENT | PTE_USER | PTE_WRITABLE;
+				if(vmm_map_user_page(current_task->mm, fault_addr & PAGE_MASK, (uintptr_t)hp, hflags) != 0){
+					Pmm_Free(hp, 1);
 					goto pf_error;
 				}
 				current_task->mm->rss++;
@@ -311,7 +392,20 @@ void interrupt_PF(exc_frame_t *f){
 	if ((error_code & PF_ERR_PRESENT) && (error_code & PF_ERR_WRITE)) {
 		if (current_task && current_task->mm && fault_addr < USER_VADDR_MAX) {
 			vm_area_t *vma = find_vma(current_task->mm, fault_addr);
-			if (vma && (vma->vm_flags & VM_WRITE)) {
+			_Bool cow_page = false;
+			if(!vma && fault_addr >= current_task->mm->start_brk && fault_addr < current_task->mm->start_stack){
+				uintptr_t *hp = (uintptr_t*)get_pte((uintptr_t)current_task->mm->pgd, fault_addr & PAGE_MASK, 0, 0);
+				if(hp && ((*hp) & PTE_PRESENT)){
+					*hp = (*hp & ~PTE_COW) | PTE_WRITABLE;
+					set_cr3(get_cr3());
+					return;
+				}
+			}
+			if (vma) {
+				uintptr_t *cow_pte = (uintptr_t*)get_pte((uintptr_t)current_task->mm->pgd, fault_addr & PAGE_MASK, 0, 0);
+				if (cow_pte && ((*cow_pte) & PTE_PRESENT) && ((*cow_pte) & PTE_COW)) cow_page = true;
+			}
+			if (vma && ((vma->vm_flags & VM_WRITE) || cow_page)) {
 				if (do_wp_page(current_task->mm, fault_addr) == 0)return;
 				int fix = do_wp_fix(current_task->mm, fault_addr);
 				if (fix == 0)return;
@@ -329,8 +423,8 @@ void interrupt_PF(exc_frame_t *f){
 		}
 	}
 pf_error:
-	//用户态缺页且无法处理
-	if(error_code & PF_ERR_USER){
+	//用户态缺页且无法处理=
+	if((error_code & PF_ERR_USER) || (fault_addr < USER_VADDR_MAX && current_task && current_task->mm && find_vma(current_task->mm, fault_addr) != NULL)){
 		user_fault_report(exception_names[INT_GATE_PF], f, error_code, true, fault_addr);
 		user_exception_exit(SIGSEGV);
 	}

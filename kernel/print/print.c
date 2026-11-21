@@ -10,6 +10,8 @@
 #include <mm/vmm.h>
 #include <idt.h>
 #include <task.h>
+#include <irq.h>
+#include <poll.h>
 
 
 #define USER_PRINTK_LEVEL 2 //用户程序可打印的最低级别
@@ -61,6 +63,7 @@ static int text_pos = 0;//文本缓冲区当前写入位置
 static int info_head = 0;//日志信息数组写入索引
 static int info_count = 0;//已记录日志条数
 static int console_read = 0;//print_to_console已读取条数（从最旧条目起算的偏移）
+static uint64_t g_klog_seq = 0;//全局日志序号
 
 //日志级别字符串
 static const char *level_strings[] = {
@@ -93,6 +96,7 @@ int InitPrintk(){
 	info_head = 0;
 	info_count = 0;
 	console_read = 0;
+	g_klog_seq = 0;
 	CreateKernelThread(task_putlog,4096,"Kernel Log");
 	return 0;
 }
@@ -125,7 +129,10 @@ static void printk_buffer_write(int level, int length, const char *msg,int fac){
 	text_pos += len;
 	if(((fac <= 0x11) && (fac >= 0x00)) || (fac == PRINTK_FAC_OTHER))info->fac = (uint8_t)fac;
 	else info->fac = PRINTK_FAC_KERNEL;
+	info->seq = ++ g_klog_seq;
+	info->usec = SYSTEM_TimerTicks * 10000ULL;//每tick10ms
 	printk_restore_irq(iflags);
+	PollWakeAll();//有新日志,唤醒/dev/kmsg等读取者
 }
 
 int printk(const char* fmt, ...){
@@ -167,6 +174,133 @@ void printk_log(int level, const char *msg){
 	level = level & 0x7;
 	if(level < 0 || (level > PRINTK_LVL_DEBUG && level != PRINTK_LVL_NONE))level = PRINTK_LVL_INFO;
 	printk_buffer_write(level, (int)strlen(msg), msg, fac);
+}
+
+//seq之后是否还有未读日志
+int printk_kmsg_has_new(uint64_t seq){
+	uint64_t iflags = printk_save_irq();
+	cli();
+	int found = 0;
+	if(PRINTK_text_buffer && PRINTK_log_info){
+		for(int i = 0;i < info_count;i ++){
+			int idx = (info_head + i) % PRINTK_COUNT_MAX;
+			if(PRINTK_log_info[idx].seq > seq){ found = 1; break; }
+		}
+	}
+	printk_restore_irq(iflags);
+	return found;
+}
+
+//把无符号整数按十进制写入*p并前移指针
+static void kmsg_putnum(char **p, uint64_t v){
+	char t[24];
+	int n = 0;
+	if(!v)t[n ++] = '0';
+	while(v){ t[n ++] = (char)('0' + (int)(v % 10)); v /= 10; }
+	while(n)*(*p) ++ = t[-- n];
+}
+
+//按指定格式格式化一条记录
+static int kmsg_format_one(const PRINTK_LOG_INFO_t *info, char *buf, int64_t buflen, int devkmsg){
+	if(!info || !buf || buflen <= 0)return 0;
+	int lvl   = info->level;
+	int fac   = info->fac;
+	int len   = info->length;
+	int start = info->start;
+	if(len < 0)len = 0;
+	if(start < 0 || start + len > PRINTK_TEXT_BUFFER_SIZE)len = 0;
+	uint32_t pri  = (uint32_t)(((unsigned)fac << 3) | ((unsigned)lvl & 7u));
+	//构造头部
+	char hdr[64];
+	char *p = hdr;
+	if(devkmsg){
+		kmsg_putnum(&p, pri);       *p ++ = ',';
+		kmsg_putnum(&p, info->seq); *p ++ = ',';
+		kmsg_putnum(&p, info->usec);*p ++ = ',';
+		*p ++ = '-'; *p ++ = ';';
+	}else{
+		*p ++ = '<'; kmsg_putnum(&p, pri); *p ++ = '>';
+	}
+	int h = (int)(p - hdr);
+	//缓冲不足时截断消息体
+	int64_t room = buflen - h - 1;
+	if(room < 0)room = 0;
+	if(len > room)len = (int)room;
+	memcpy(buf, hdr, (uint64_t)h);
+	if(len > 0)memcpy(buf + h, &PRINTK_text_buffer[start], (uint64_t)len);
+	buf[h + len] = '\n';
+	return h + len + 1;
+}
+
+//读*seq 之后的第一条记录,成功则把*seq前移到该记录序号
+int64_t printk_kmsg_read_from(uint64_t *seq, char *buf, int64_t buflen){
+	if(!seq || !buf || buflen <= 0)return -EINVAL;
+	uint64_t iflags = printk_save_irq();
+	cli();
+	if(!PRINTK_text_buffer || !PRINTK_log_info){
+		printk_restore_irq(iflags);
+		return -EAGAIN;
+	}
+	PRINTK_LOG_INFO_t snap;
+	int found = 0;
+	for(int i = 0;i < info_count;i ++){
+		int idx = (info_head + i) % PRINTK_COUNT_MAX;
+		PRINTK_LOG_INFO_t *info = &PRINTK_log_info[idx];
+		if(info->seq > *seq){ snap = *info; found = 1; break; }
+	}
+	printk_restore_irq(iflags);
+	if(!found)return -EAGAIN;
+	int n = kmsg_format_one(&snap, buf, buflen, 1);
+	*seq = snap.seq;
+	return (int64_t)n;
+}
+
+//日志缓冲区容量
+int64_t printk_klog_size(void){
+	return PRINTK_TEXT_BUFFER_SIZE;
+}
+
+//当前环形缓冲中的日志条数
+int printk_klog_count(void){
+	uint64_t iflags = printk_save_irq();
+	cli();
+	int n = info_count;
+	printk_restore_irq(iflags);
+	return n;
+}
+
+//按旧到新导出全部日志
+int64_t printk_klog_read_all(char *buf, int64_t buflen){
+	if(!buf || buflen <= 0)return -EINVAL;
+	uint64_t iflags = printk_save_irq();
+	cli();
+	int total = info_count;
+	printk_restore_irq(iflags);
+	int64_t off = 0;
+	for(int i = 0;i < total && off < buflen;i ++){
+		uint64_t f2 = printk_save_irq();
+		cli();
+		int idx = (info_head + i) % PRINTK_COUNT_MAX;
+		PRINTK_LOG_INFO_t snap = PRINTK_log_info[idx];
+		printk_restore_irq(f2);
+		int w = kmsg_format_one(&snap, buf + off, buflen - off, 0);
+		if(w <= 0)break;
+		off += w;
+	}
+	return off;
+}
+
+//清空全部日志
+void printk_klog_clear(void){
+	uint64_t iflags = printk_save_irq();
+	cli();
+	text_pos = 0;
+	info_head = 0;
+	info_count = 0;
+	console_read = 0;
+	g_klog_seq = 0;
+	if(PRINTK_log_info)memset(PRINTK_log_info, 0, sizeof(PRINTK_LOG_INFO_t) * PRINTK_COUNT_MAX);
+	printk_restore_irq(iflags);
 }
 
 void print_to_console(int count){

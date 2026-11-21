@@ -83,17 +83,32 @@ int FsGetcwd(char *buf, int size){
 static struct dentry *dir_lookup(struct dentry *dir, const char *name){
     if(!dir || !dir->d_inode || !name || !*name)return NULL;
     if((dir->d_inode->i_mode & S_IFMT) != S_IFDIR)return NULL;
+    if(name[0] == '.' && name[1] == 0)return dget(dir);
+    if(name[0] == '.' && name[1] == '.' && name[2] == 0)return dget(dir->d_parent ? dir->d_parent : dir);
     struct dentry *d = d_lookup(dir, name);
     if(d){
         if(d->d_inode)return d;
         if(dir->d_inode->i_op && dir->d_inode->i_op->lookup)
             dir->d_inode->i_op->lookup(dir->d_inode, d, 0);
+        if(d->d_inode)return d;
+        struct dentry *hit = d_lookup_subdirs(dir, name);
+        if(hit){
+            dput(d);
+            return hit;
+        }
         return d;
     }
     if(!dir->d_inode->i_op || !dir->d_inode->i_op->lookup)return NULL;
     d = d_alloc(dir, name);
     if(!d)return NULL;
     dir->d_inode->i_op->lookup(dir->d_inode, d, 0);
+    if(!d->d_inode){
+        struct dentry *hit = d_lookup_subdirs(dir, name);
+        if(hit){
+            dput(d);
+            return hit;
+        }
+    }
     return d;
 }
 
@@ -123,6 +138,8 @@ static int dir_create(struct dentry *dir, const char *name, int isdir, uint16_t 
     uint16_t m = (uint16_t)(mode & ~CurrentCred()->umask & 07777);
     int r = fn(din, d, m);
     if(r){ dput(d); return r; }
+    if(d->d_parent != dir)d->d_parent = dir;
+    if(!d->d_inode)d_drop(d);
     if(out)*out = d;
     else dput(d);
     return 0;
@@ -137,6 +154,12 @@ static int dir_remove(struct dentry *dir, const char *name, int isdir){
     if(pr)return pr;
     struct dentry *d = dir_lookup(dir, name);
     if(!d)return -ENOMEM;
+    if(!d->d_inode){
+        d_drop(d);
+        dput(d);
+        d = dir_lookup(dir, name);
+        if(!d)return -ENOMEM;
+    }
     //粘滞位目录，只有root、目录属主或文件属主能删
     if((din->i_mode & S_ISVTX) && d->d_inode){
         const cred_t *c = CurrentCred();
@@ -169,7 +192,16 @@ static int dir_rename(struct dentry *odir, const char *oname, struct dentry *ndi
     if(pr)return pr;
     struct dentry *od = dir_lookup(odir, oname);
     if(!od)return -ENOMEM;
-    if(!od->d_inode){ dput(od); return -ENOENT; }
+    if(!od->d_inode){
+        d_drop(od);
+        dput(od);
+        od = dir_lookup(odir, oname);
+        if(!od)return -ENOMEM;
+        if(!od->d_inode){
+            dput(od);
+            return 0;
+        }
+    }
     struct dentry *nd = dir_lookup(ndir, nname);
     if(!nd){ dput(od); return -ENOMEM; }
     int r;
@@ -270,8 +302,13 @@ int FsOpen(const char *path, int flags, fs_file_t *out){
         if((flags & O_CREAT) && (flags & O_EXCL)){//已经存在
             dput(p.dentry);
             r = -EEXIST;
+        }else if(!p.dentry->d_inode && (flags & O_CREAT)){
+            d_drop(p.dentry);
+            dput(p.dentry);
+            r = -ENOENT;
         }
-    }else if(r == -ENOENT && (flags & O_CREAT)){
+    }
+    if(r == -ENOENT && (flags & O_CREAT)){
         r = path_create(path, 0, 0644, &p.dentry);
         if(r == 0)created = true;
         if(r == -EEXIST){//别的任务抢先建好了
@@ -279,6 +316,8 @@ int FsOpen(const char *path, int flags, fs_file_t *out){
             r = path_lookup(path, root, 0, &p);
         }
         p.mnt = root->mnt;
+    }else if(r == -ENOENT){
+        goto done;
     }
     if(r == 0)r = open_dentry(p.dentry, p.mnt, flags, out);
 done:
@@ -305,17 +344,32 @@ int FsOpenAt(struct dentry *dir, const char *name, int flags, fs_file_t *out){
         dput(d);
         r = dir_create(dir, name, 0, 0644, &d);
         if(r == 0)created = true;
-        if(r == -EEXIST){
-            d = dir_lookup(dir, name);
-            r = d ? 0 : -ENOENT;
+        if(r == -EEXIST || (r == 0 && (!d || !d->d_inode))){
+            if(d){ d_drop(d); dput(d); d = NULL; }
+            r = dir_create(dir, name, 0, 0644, &d);
+            if(r == 0)created = true;
         }
-        if(r || !d){ if(d)dput(d); r = r ? r : -ENOENT; goto done; }
+        if(r || !d || !d->d_inode){
+            if(d)dput(d);
+            r = r ? r : -ENOENT;
+            goto done;
+        }
     }
     r = open_dentry(d, NULL, flags, out);
 done:
     spin_unlock_irqrestore(&g_fs_lock, lk);
     if(r == 0 && created)notify_at(dir,name,IN_CREATE);
     if(r == 0)notify_at(dir,name,IN_OPEN);
+    return r;
+}
+
+//按已解析的目录项再打开一次
+int FsOpenDentry(struct dentry *d, struct vfsmount *mnt, int flags, fs_file_t *out){
+    if(!d || !d->d_inode || !out)return -EINVAL;
+    uint64_t lk;
+    spin_lock_irqsave(&g_fs_lock,lk);
+    int r = open_dentry(dget(d),mnt,flags,out);
+    spin_unlock_irqrestore(&g_fs_lock,lk);
     return r;
 }
 
@@ -950,16 +1004,24 @@ int FsLstat(const char *path, struct stat *st){
 }
 
 int FsStatAt(struct dentry *dir, const char *name, struct stat *st){
+    if(!dir || !name || !st)return -EINVAL;
     uint64_t lk;
     spin_lock_irqsave(&g_fs_lock, lk);
     int r = -ENOENT;
-    struct dentry *d = dir_lookup(dir, name);
-    if(d){
-        if(d->d_inode){
-            inode_to_stat(d->d_inode, st);
-            r = 0;
+    if(name[0] == '.' && name[1] == 0){
+        if(dir->d_inode){ inode_to_stat(dir->d_inode, st); r = 0; }
+    }else if(name[0] == '.' && name[1] == '.' && name[2] == 0){
+        struct dentry *up = dir->d_parent ? dir->d_parent : dir;
+        if(up->d_inode){ inode_to_stat(up->d_inode, st); r = 0; }
+    }else{
+        struct dentry *d = dir_lookup(dir, name);
+        if(d){
+            if(d->d_inode){
+                inode_to_stat(d->d_inode, st);
+                r = 0;
+            }
+            dput(d);
         }
-        dput(d);
     }
     spin_unlock_irqrestore(&g_fs_lock, lk);
     return r;
@@ -1222,6 +1284,17 @@ static int mount_root_ext2(void){
     if(!sb)return -ENOMEM;
     struct vfsmount *mnt = VfsKernMount(sb, root, 0);
     if(!mnt)return -ENOMEM;
+    if(root && root->d_inode && (root->d_inode->i_mode & S_IFMT) == S_IFDIR &&
+       !(root->d_inode->i_mode & 0111)){
+        root->d_inode->i_mode = (uint16_t)((root->d_inode->i_mode & S_IFMT) | 0755);
+        if(root->d_inode->i_op && root->d_inode->i_op->setattr){
+            struct iattr ia;
+            memset(&ia, 0, sizeof(ia));
+            ia.ia_valid = ATTR_MODE;
+            ia.ia_mode  = 0755;
+            root->d_inode->i_op->setattr(root, &ia);
+        }
+    }
     g_vfs_root.mnt    = mnt;
     g_vfs_root.dentry = root;
     return 0;

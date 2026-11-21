@@ -60,15 +60,15 @@ void print_ok(void);
 #define PRINTK_FAC_VIRT   		0x11  //虚拟化
 #define PRINTK_FAC_OTHER  		0xFF  //其他
 
-/* —— 日志条目元数据 —— */
-//原理：每条printk调用生成一条PRINTK_LOG_INFO，记录级别、时间戳和文本缓冲区偏移，
-//      print_to_console()遍历此数组将文本格式化输出
+//日志条目元数据
 typedef struct PRINTK_LOG_INFO {
 	uint8_t    level;   //日志级别 (0-7)
 	rtc_time_t time;    //记录时刻
 	int        start;   //在PRINTK_text_buffer中的字节偏移
 	int        length;  //消息长度（不含 '\0'）
 	uint8_t    fac;		//设施号
+	uint64_t   seq;     //全局递增序号
+	uint64_t   usec;    //开机以来的微秒数
 } PRINTK_LOG_INFO_t;
 
 extern char*              PRINTK_text_buffer;
@@ -78,6 +78,12 @@ extern volatile int       PRINTK_in_irq;
 int  InitPrintk(void);
 int  printk(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 void printk_log(int level, const char *msg);//按指定级别写入一段已格式化的文本
+int     printk_kmsg_has_new(uint64_t seq);//seq之后是否还有未读日志
+int64_t printk_kmsg_read_from(uint64_t *seq, char *buf, int64_t buflen);//读*seq之后的一条记录并前移*seq
+int64_t printk_klog_read_all(char *buf, int64_t buflen);//按旧到新导出全部日志
+int64_t printk_klog_size(void);//日志缓冲区容量
+int     printk_klog_count(void);//当前环形缓冲中的日志条数
+void    printk_klog_clear(void);//清空全部日志
 void print_to_console(int count);
 void panic(const char* fmt, ...);
 

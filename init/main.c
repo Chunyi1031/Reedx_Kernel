@@ -98,6 +98,7 @@ void fill_utsname(){
     strcpy(system_utsname.version,"(unknown)");
     strcpy(system_utsname.machine,"x86_64");
     strcpy(system_utsname.domainname,"(none)");
+    printk(PRINTK_INFO"%s",SYSTEM_buildStamp);
 }
 
 //初始化CR4
@@ -129,14 +130,13 @@ void KernelMain(){
     InitAPIC();//初始化APIC
     TaskInit();//初始化多任务管理
     InitPrintk();//初始化printk
+    fill_utsname();//填充系统信息
     KeyboardInit();//初始化键盘
     InitSyscall();//初始化系统调用
     //彻底切换内核所有信息到高半区
     switch_kernel_info_to_high();
     switch_kernel_stack_to_high();
-    fill_utsname();//填充系统信息
     sti();//启用中断
-    printk(PRINTK_INFO"%s",SYSTEM_buildStamp);
     if(!InitDiskAndFs())printk(PRINTK_WARNING"Disk init failed!");//初始化磁盘及文件系统
     FsMkdir("/tmp", 01777);
     FsMount("tmpfs", "/tmp");

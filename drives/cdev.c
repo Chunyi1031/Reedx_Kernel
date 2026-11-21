@@ -10,6 +10,7 @@
 #include <drives/tty.h>
 #include <serial.h>
 #include <vfs.h>
+#include <poll.h>
 #include <print.h>
 
 #define CDEV_MAX 16//注册表大小
@@ -128,8 +129,18 @@ static const struct file_operations g_serial_fops = {
 
 //kmsg读
 static int64_t kmsg_read(struct file *f, char *buf, uint64_t len, uint64_t *pos){
-    (void)f; (void)buf; (void)len; (void)pos;
-    return -EAGAIN;
+    (void)f;
+    if(!pos)return -EINVAL;
+    return printk_kmsg_read_from(pos, buf, (int64_t)len);
+}
+
+//kmsg就绪判定
+static short kmsg_poll(struct file *f){
+    int acc = f->f_flags & O_ACCMODE;
+    short rv = 0;
+    if(acc != O_WRONLY && printk_kmsg_has_new(f->f_pos))rv |= FSPOLL_IN;
+    if(acc != O_RDONLY)rv |= FSPOLL_OUT;
+    return rv;
 }
 
 //kmsg写
@@ -165,6 +176,7 @@ static int64_t kmsg_write(struct file *f, const char *buf, uint64_t len, uint64_
 static const struct file_operations g_kmsg_fops = {
     .read  = kmsg_read,
     .write = kmsg_write,
+    .poll  = kmsg_poll,
 };
 
 //随机字节源

@@ -20,6 +20,7 @@
 #include <mm/pmm.h>
 #include <mm/vmm.h>
 #include <rtc.h>
+#include <task.h>
 
 #define EXT2_MAGIC       0xEF53u
 #define EXT2_ROOT_INO    2u
@@ -315,6 +316,9 @@ static struct inode *ext2_iget(struct super_block *sb, uint32_t ino){
     }
     //块映射表和统计信息
     for(int k = 0;k < EXT2_BLOCKS;k ++)ii->i_block[k] = di.i_block[k];
+    if((di.i_mode & S_IFMT) == S_IFDIR && !(di.i_mode & 0111)){
+        di.i_mode = (uint16_t)((di.i_mode & S_IFMT) | 0755);
+    }
     inode->i_mode   = di.i_mode;
     inode->i_uid    = di.i_uid;
     inode->i_gid    = di.i_gid;
@@ -1254,8 +1258,13 @@ static int ext2_setattr(struct dentry *dentry, void *iattr){
         int r = ext2_truncate(inode, ia->ia_size);
         if(r)return r;
     }
-    if(ia->ia_valid & ATTR_MODE)
-        inode->i_mode = (uint16_t)((inode->i_mode & S_IFMT) | (ia->ia_mode & 07777));
+    if(ia->ia_valid & ATTR_MODE){
+        uint16_t nmode = (uint16_t)((inode->i_mode & S_IFMT) | (ia->ia_mode & 07777));
+        if((inode->i_mode & S_IFMT) == S_IFDIR && !(nmode & 0111)){
+            return -EINVAL;
+        }
+        inode->i_mode = nmode;
+    }
     if(ia->ia_valid & ATTR_UID)inode->i_uid = ia->ia_uid;
     if(ia->ia_valid & ATTR_GID)inode->i_gid = ia->ia_gid;
     if(ia->ia_valid & ATTR_ATIME){ inode->i_atime_s = ia->ia_atime; inode->i_atime_ns = 0; }

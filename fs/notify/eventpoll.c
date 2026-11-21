@@ -13,6 +13,7 @@
 #include <irq.h>
 #include <syscalls.h>
 #include <kstring.h>
+#include <print.h>
 
 //单个被监视的fd
 typedef struct epitem {
@@ -49,7 +50,13 @@ short EpollReadyMask(void *inst){
     for(int i = 0;i < EP_MAX_WATCH;i ++){
         epitem_t *it = &ep->items[i];
         if(!it->used)continue;
-        if(ep_item_ready(it))return FSPOLL_IN;
+        short rv = ep_item_ready(it);
+        if(rv & FSPOLL_NVAL){
+            it->used = false;
+            if(ep->count)ep->count --;
+            continue;
+        }
+        if(rv)return FSPOLL_IN;
     }
     return 0;
 }
@@ -145,6 +152,11 @@ int EpollWait(int epfd, kepoll_event_t *out, int maxevents, int64_t timeout_ms){
             epitem_t *it = &ep->items[i];
             if(!it->used)continue;
             short rv = ep_item_ready(it);
+            if(rv & FSPOLL_NVAL){
+                it->used = false;
+                if(ep->count)ep->count --;
+                continue;
+            }
             if(!rv)continue;
             out[n].events = (uint32_t)(rv & 0xFFFF);
             out[n].data   = it->data;
