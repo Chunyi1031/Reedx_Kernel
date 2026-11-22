@@ -135,7 +135,7 @@ int AnonTimerFdCreate(int clockid, int flags){
 }
 
 //装载/解除定时器
-int AnonTimerFdSetTime(int fd, uint64_t value_ns, uint64_t interval_ns, _Bool disarm){
+int AnonTimerFdSetTime(int fd, uint64_t value_ns, uint64_t interval_ns, _Bool disarm, _Bool abstime){
     timerfd_obj_t *t = (timerfd_obj_t*)AnonFromFd(fd);
     if(!t || t->hdr.kind != ANON_TIMERFD)return -EBADF;
     t->interval_ticks = ns_to_ticks(interval_ns);
@@ -143,7 +143,13 @@ int AnonTimerFdSetTime(int fd, uint64_t value_ns, uint64_t interval_ns, _Bool di
         t->next_tick = 0;
         return 0;
     }
-    uint64_t d = ns_to_ticks(value_ns);
+    uint64_t d;
+    if(abstime){
+        uint64_t now_ns = SYSTEM_TimerTicks * 10000000ULL;
+        d = (value_ns > now_ns) ? ns_to_ticks(value_ns - now_ns) : 0;
+    }else{
+        d = ns_to_ticks(value_ns);
+    }
     if(d == 0)d = 1;
     t->next_tick = SYSTEM_TimerTicks + d;
     return 0;

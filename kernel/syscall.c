@@ -3478,8 +3478,9 @@ static long sys_timerfd_settime(long fd, long flags, long newv, long oldv, long 
 	}
 	uint64_t value_ns = ((uint64_t)ns.value_sec * 1000000000ULL + (uint64_t)ns.value_nsec);
 	uint64_t interval_ns = ((uint64_t)ns.interval_sec * 1000000000ULL + (uint64_t)ns.interval_nsec);
-	_Bool disarm = (flags & 1) != 0;
-	return AnonTimerFdSetTime((int)fd, value_ns, interval_ns, disarm);//装载定时器
+	_Bool abstime = (flags & 1) != 0;
+	_Bool disarm  = (value_ns == 0);
+	return AnonTimerFdSetTime((int)fd, value_ns, interval_ns, disarm, abstime);//装载定时器
 }
 
 /**

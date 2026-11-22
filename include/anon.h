@@ -53,7 +53,7 @@ short AnonPoll(void *obj, short want);//判定就绪事件位
 void AnonTimerTick(void);//定时器中断里推进所有timerfd
 int AnonEventFd(uint32_t initval, int flags);//创建eventfd
 int AnonTimerFdCreate(int clockid, int flags);//创建timerfd
-int AnonTimerFdSetTime(int fd, uint64_t value_ns, uint64_t interval_ns, _Bool disarm);//装载/解除定时器
+int AnonTimerFdSetTime(int fd, uint64_t value_ns, uint64_t interval_ns, _Bool disarm, _Bool abstime);//装载/解除定时器
 int AnonTimerFdGetTime(int fd, uint64_t *value_ns, uint64_t *interval_ns);//查询剩余时间与间隔
 int AnonSignalFd(uint64_t kmask, int flags);//创建signalfd
 int AnonPidFdOpen(long pid, int flags);//打开一个指向进程的pidfd

@@ -352,11 +352,12 @@ static int proc_gen_mounts(char *out, int cap){
 static int proc_gen_status(char *out, int cap, uint32_t pid){
     task_struct *t = TaskFind((pid_t)pid);
     if(!t)return -ESRCH;
+    char st = (t->state == TASK_RUNNING || t->state == TASK_READY) ? 'R'
+            : (t->state == TASK_TERMINATED) ? 'Z' : 'S';
     return sprintf(out,
         "Name:\t%s\nPid:\t%d\nPPid:\t%d\nState:\t%c\n"
         "Uid:\t%u\t%u\t%u\t%u\nGid:\t%u\t%u\t%u\t%u\n",
-        t->name, (int)t->pid, (int)t->parent,
-        t->state == TASK_RUNNING ? 'R' : (t->state == TASK_READY ? 'R' : 'S'),
+        t->name, (int)t->pid, (int)t->parent, st,
         (unsigned)t->cred.uid, (unsigned)t->cred.euid, (unsigned)t->cred.suid, (unsigned)t->cred.uid,
         (unsigned)t->cred.gid, (unsigned)t->cred.egid, (unsigned)t->cred.sgid, (unsigned)t->cred.gid);
 }
