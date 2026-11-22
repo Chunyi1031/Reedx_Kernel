@@ -217,7 +217,7 @@ static _Bool rtc_read_efi(rtc_time_t *tm){
 	memset(&et, 0, sizeof(et));
 	uintptr_t saved_cr3 = get_cr3();
 	s = UEFI_RuntimeServices->GetTime(&et, NULL);
-	if (get_cr3() != saved_cr3) set_cr3(KERNEL_PML4);
+	if (get_cr3() != saved_cr3)set_cr3(saved_cr3);
 	if (s != 0) {
 		rtc_efi_available = false;
 		return false;

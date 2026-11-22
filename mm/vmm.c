@@ -208,6 +208,160 @@ int vmm_file_fill_page(vm_area_t *vma, uintptr_t page_va, uintptr_t kpage){
     return 0;
 }
 
+//同一(inode, 页号)在所有进程的共享映射里共用一张物理页
+#define FP_MAX_ENTRIES  8192
+#define FP_HASH_BITS    10
+#define FP_HASH_SIZE    (1u << FP_HASH_BITS)
+#define FP_NIL          0xFFFFFFFFu
+
+typedef struct fpage_ent {
+    struct inode *fp_inode;   //文件inode
+    uint64_t      fp_pgoff;   //文件内页号
+    uintptr_t     fp_page;    //物理页
+    uint32_t      fp_refs;    //被映射次数
+    uint32_t      fp_next;    //哈希链/空闲链
+} fpage_ent_t;
+
+static fpage_ent_t g_fp_ent[FP_MAX_ENTRIES];
+static uint32_t    g_fp_hash[FP_HASH_SIZE];
+static uint32_t    g_fp_free;
+static _Bool       g_fp_inited;
+static spinlock_t  g_fp_lock = {0};
+
+//初始化哈希表
+static uint32_t fp_hash(struct inode *ino, uint64_t pgoff){
+    uint64_t h = (uint64_t)(uintptr_t)ino * 0x9E3779B97F4A7C15ULL;
+    h ^= pgoff * 0xC2B2AE3D27D4EB4FULL;
+    h ^= h >> 29;
+    return (uint32_t)(h & (FP_HASH_SIZE - 1));
+}
+
+//初始化文件页缓存
+static void fp_init(void){
+    if(g_fp_inited)return;
+    for(uint32_t i = 0; i < FP_HASH_SIZE; i ++)g_fp_hash[i] = FP_NIL;
+    for(uint32_t i = 0; i < FP_MAX_ENTRIES; i ++)g_fp_ent[i].fp_next = (i + 1 < FP_MAX_ENTRIES) ? (i + 1) : FP_NIL;
+    g_fp_free = 0;
+    g_fp_inited = true;
+}
+
+//查找条目
+static uint32_t fp_find(struct inode *ino, uint64_t pgoff){
+    uint32_t i = g_fp_hash[fp_hash(ino, pgoff)];
+    while(i != FP_NIL){
+        if(g_fp_ent[i].fp_inode == ino && g_fp_ent[i].fp_pgoff == pgoff)return i;
+        i = g_fp_ent[i].fp_next;
+    }
+    return FP_NIL;
+}
+
+//摘掉一个条目并归还物理页
+static void fp_remove(uint32_t i){
+    uint32_t *pp = &g_fp_hash[fp_hash(g_fp_ent[i].fp_inode, g_fp_ent[i].fp_pgoff)];
+    while(*pp != FP_NIL){
+        if(*pp == i){ *pp = g_fp_ent[i].fp_next; break; }
+        pp = &g_fp_ent[*pp].fp_next;
+    }
+    Pmm_Free((void*)g_fp_ent[i].fp_page, 1);
+    g_fp_ent[i].fp_inode = NULL;
+    g_fp_ent[i].fp_page  = 0;
+    g_fp_ent[i].fp_refs  = 0;
+    g_fp_ent[i].fp_next  = g_fp_free;
+    g_fp_free = i;
+}
+
+//按(inode,页号)释放一次引用
+static void fp_unref(struct inode *ino, uint64_t pgoff){
+    uint64_t lk;
+    spin_lock_irqsave(&g_fp_lock, lk);
+    uint32_t i = fp_find(ino, pgoff);
+    if(i != FP_NIL && g_fp_ent[i].fp_refs){
+        g_fp_ent[i].fp_refs --;
+        if(!g_fp_ent[i].fp_refs)fp_remove(i);
+    }
+    spin_unlock_irqrestore(&g_fp_lock, lk);
+}
+
+//引用加一
+static void fp_ref_page(uintptr_t page){
+    uint64_t lk;
+    spin_lock_irqsave(&g_fp_lock, lk);
+    for(uint32_t i = 0; i < FP_MAX_ENTRIES; i ++){
+        if(g_fp_ent[i].fp_page == page && g_fp_ent[i].fp_refs){
+            g_fp_ent[i].fp_refs ++;
+            break;
+        }
+    }
+    spin_unlock_irqrestore(&g_fp_lock, lk);
+}
+
+//取一页共享文件页(引用加一)
+uintptr_t vmm_file_shared_page(vm_area_t *vma, uintptr_t page_va){
+    if(!vma || !vma->vm_file || !vma->vm_file->ff || !vma->vm_file->ff->inode)return 0;
+    struct inode *ino = vma->vm_file->ff->inode;
+    uint64_t pgoff = vma->vm_pgoff + (page_va - vma->vm_start) / PAGE_SIZE;
+    uint64_t lk;
+    spin_lock_irqsave(&g_fp_lock, lk);
+    fp_init();
+    uint32_t i = fp_find(ino, pgoff);
+    if(i != FP_NIL){
+        g_fp_ent[i].fp_refs ++;
+        uintptr_t page = g_fp_ent[i].fp_page;
+        spin_unlock_irqrestore(&g_fp_lock, lk);
+        return page;
+    }
+    if(g_fp_free == FP_NIL){
+        spin_unlock_irqrestore(&g_fp_lock, lk);
+        return 0;
+    }
+    spin_unlock_irqrestore(&g_fp_lock, lk);
+    void *pg = Pmm_Malloc(1);
+    if(!pg)return 0;
+    memset((void*)PHYS_TO_VIRT((uintptr_t)pg), 0, PAGE_SIZE);
+    if(vmm_file_fill_page(vma, page_va, (uintptr_t)pg) != 0){
+        Pmm_Free(pg, 1);
+        return 0;
+    }
+    spin_lock_irqsave(&g_fp_lock, lk);
+    i = fp_find(ino, pgoff);
+    if(i != FP_NIL){
+        g_fp_ent[i].fp_refs ++;
+        uintptr_t page = g_fp_ent[i].fp_page;
+        spin_unlock_irqrestore(&g_fp_lock, lk);
+        Pmm_Free(pg, 1);
+        return page;
+    }
+    i = g_fp_free;
+    g_fp_free = g_fp_ent[i].fp_next;
+    g_fp_ent[i].fp_inode = ino;
+    g_fp_ent[i].fp_pgoff = pgoff;
+    g_fp_ent[i].fp_page  = (uintptr_t)pg;
+    g_fp_ent[i].fp_refs  = 1;
+    uint32_t b = fp_hash(ino, pgoff);
+    g_fp_ent[i].fp_next = g_fp_hash[b];
+    g_fp_hash[b] = i;
+    spin_unlock_irqrestore(&g_fp_lock, lk);
+    return (uintptr_t)pg;
+}
+
+void vmm_file_shared_unref(vm_area_t *vma, uintptr_t page_va){
+    if(!vma || !vma->vm_file || !vma->vm_file->ff || !vma->vm_file->ff->inode)return;
+    struct inode *ino = vma->vm_file->ff->inode;
+    uint64_t pgoff = vma->vm_pgoff + (page_va - vma->vm_start) / PAGE_SIZE;
+    fp_unref(ino, pgoff);
+}
+
+void vmm_file_shared_unref_vma(vm_area_t *vma, uintptr_t from, uintptr_t to){
+    if(!vma || !vma->vm_mm || !vma->vm_mm->pgd || !vma->vm_file)return;
+    if(from < vma->vm_start)from = vma->vm_start;
+    if(to > vma->vm_end)to = vma->vm_end;
+    for(uintptr_t va = from & PAGE_MASK; va < to; va += PAGE_SIZE){
+        uint64_t *pte = (uint64_t*)get_pte((uintptr_t)vma->vm_mm->pgd, va, 0, 0);
+        if(!pte || !pte_is_present(*pte) || !(*pte & PTE_SHARED_FILE))continue;
+        vmm_file_shared_unref(vma, va);
+    }
+}
+
 void vmm_file_writeback(mm_struct *mm, vm_area_t *vma, uintptr_t from, uintptr_t to){
     if(!mm || !mm->pgd || !vma || !vma->vm_file)return;
     if((vma->vm_flags & (VM_SHARED | VM_WRITE)) != (VM_SHARED | VM_WRITE))return;
@@ -341,7 +495,7 @@ static void vmm_free_user_pagetable(uint64_t table_phys, int level) {
         if (level < 3 && !(entry & PTE_HUGE)) {
             vmm_free_user_pagetable(child_phys, level + 1);
         } else if (Pmm_PhysAllocated((uintptr_t)child_phys)) {
-            Pmm_Free((void*)child_phys, 1);
+            if(!(entry & PTE_SHARED_FILE))Pmm_Free((void*)child_phys, 1);//共享文件页由缓存回收
         }
     }
     Pmm_Free((void*)table_phys, 1);
@@ -365,7 +519,10 @@ void vmm_destroy_address_space(mm_struct *mm){
     if(mm->pgd && mm_vma_list_sane(mm)){
         vm_area_t *vma, *tmp;
         list_for_each_entry_safe(vma, tmp, &mm->mmap, vm_list){
-            if(vma->vm_file)vmm_file_writeback(mm, vma, vma->vm_start, vma->vm_end);
+            if(vma->vm_file){
+                vmm_file_writeback(mm, vma, vma->vm_start, vma->vm_end);
+                vmm_file_shared_unref_vma(vma, vma->vm_start, vma->vm_end);
+            }
             list_del(&vma->vm_list);
             if(vma->vm_file)vmm_file_put(vma->vm_file);
             Pmm_Free((void*)VIRT_TO_PHYS((uintptr_t)vma), 1);
@@ -422,9 +579,14 @@ static void vmm_clone_pagetable(uintptr_t src_table, uintptr_t dst_table, int le
             vmm_clone_pagetable(child_phys, new_child_phys, level + 1);
             dst_virt[i] = new_child_phys | (flags & (PTE_PRESENT | PTE_WRITABLE | PTE_USER));
         } else {
-            Pmm_RefInc((void*)child_phys);//父子共享叶子页,引用计数+1
-            src_virt[i] = child_phys | (flags & ~PTE_WRITABLE) | PTE_COW;
-            dst_virt[i] = child_phys | (flags & ~PTE_WRITABLE) | PTE_COW;
+            if(entry & PTE_SHARED_FILE){
+                dst_virt[i] = entry;
+                fp_ref_page(child_phys);
+            }else{
+                Pmm_RefInc((void*)child_phys);
+                src_virt[i] = child_phys | (flags & ~PTE_WRITABLE) | PTE_COW;
+                dst_virt[i] = child_phys | (flags & ~PTE_WRITABLE) | PTE_COW;
+            }
         }
     }
 }
@@ -694,10 +856,15 @@ int vmm_munmap(mm_struct *mm, uintptr_t vaddr, uint64_t length){
     //解除映射并释放物理页
     for(uint64_t i = 0; i < pages; i++){
         uintptr_t va = start + i * PAGE_SIZE;
+        vm_area_t *ov = find_vma(mm, va);
+        uint64_t *pte = (uint64_t*)get_pte((uintptr_t)mm->pgd, va, 0, 0);
+        _Bool shared = (pte && pte_is_present(*pte) && (*pte & PTE_SHARED_FILE)) ? true : false;
         uintptr_t pa = 0;
         if(vmm_unmap_page((uintptr_t)mm->pgd, va, &pa) == 0){
             if(pa){
-                Pmm_Free((void*)pa, 1);
+                if(shared && ov && ov->vm_file && ov->vm_file->ff && ov->vm_file->ff->inode)fp_unref(ov->vm_file->ff->inode,ov->vm_pgoff + (va - ov->vm_start) / PAGE_SIZE);
+                else if(!shared)
+                    Pmm_Free((void*)pa, 1);
                 if(mm->rss > 0)mm->rss--;
             }
         }
@@ -763,7 +930,7 @@ int vmm_mprotect(mm_struct *mm, uintptr_t vaddr, uint64_t length, uint64_t prot)
         uint64_t *pte = (uint64_t*)get_pte((uintptr_t)mm->pgd, va, 0, 0);
         if (!pte || !pte_is_present(*pte)) continue;//尚未映射的页只更新VMA权限
         uintptr_t paddr = pte_get_paddr(*pte);
-        uint64_t keep = *pte & (PTE_COW | PTE_GLOBAL);
+        uint64_t keep = *pte & (PTE_COW | PTE_GLOBAL | PTE_SHARED_FILE);
         uint64_t pte_flags = PTE_PRESENT | PTE_USER;
         if (prot & VM_WRITE) pte_flags |= PTE_WRITABLE;
         if (!(prot & VM_EXEC) && cpu_nx_enabled) pte_flags |= PTE_NO_EXECUTE;

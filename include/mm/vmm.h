@@ -119,6 +119,9 @@ vmm_file_t *vmm_file_open(struct fs_file *src);//按已有打开描述再开一�
 vmm_file_t *vmm_file_get(vmm_file_t *vf);//引用计数加一
 void        vmm_file_put(vmm_file_t *vf);//引用计数减一
 int  vmm_file_fill_page(vm_area_t *vma, uintptr_t page_va, uintptr_t kpage);//从文件把page_va这一页读进物理页kpage
+uintptr_t vmm_file_shared_page(vm_area_t *vma, uintptr_t page_va);//取共享文件页(引用加一),失败返回0
+void vmm_file_shared_unref(vm_area_t *vma, uintptr_t page_va);//释放一次共享文件页引用
+void vmm_file_shared_unref_vma(vm_area_t *vma, uintptr_t from, uintptr_t to);//按页表项释放VMA范围内的共享文件页
 void vmm_file_writeback(mm_struct *mm, vm_area_t *vma, uintptr_t from, uintptr_t to);//把[from,to)范围内已映射的页写回文件
 void vmm_sync_file(mm_struct *mm, struct fs_file *ff);//把某个文件在所有映射里的脏页写回
 void vmm_msync(mm_struct *mm, uintptr_t start, uintptr_t end);//把[start,end)范围内所有文件映射的脏页写回

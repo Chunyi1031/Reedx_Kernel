@@ -1576,9 +1576,27 @@ static int ext2_sync_fs(struct super_block *sb, int wait){
     return 0;
 }
 
+//按超级块里的块数/空闲块数上报容量
+static int ext2_statfs(struct super_block *sb, void *kstatfs){
+    ext2_sb_info_t *s = EX2SB(sb);
+    kstatfs_t *st = (kstatfs_t*)kstatfs;
+    if(!s || !st)return -EINVAL;
+    st->f_type    = (long)sb->s_magic;
+    st->f_bsize   = (long)s->block_size;
+    st->f_frsize  = (long)s->block_size;
+    st->f_blocks  = (long)s->blocks_count;
+    st->f_bfree   = (long)s->free_blocks_count;
+    st->f_bavail  = (long)s->free_blocks_count;
+    st->f_files   = (long)s->inodes_count;
+    st->f_ffree   = (long)s->free_inodes_count;
+    st->f_namelen = 255;
+    return 0;
+}
+
 static const struct super_operations g_ext2_sop = {
     .evict_inode = ext2_evict_inode,
     .sync_fs     = ext2_sync_fs,
+    .statfs      = ext2_statfs,
 };
 
 //挂载

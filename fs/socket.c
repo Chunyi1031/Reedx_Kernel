@@ -98,8 +98,9 @@ typedef struct sk_dgram {
     char             data[1];
 } sk_dgram_t;
 
-#define SK_DGRAM_MAXLEN 1024//单条数据报最大负载
+#define SK_DGRAM_MAXLEN 8192//单条数据报最大负载
 #define SK_DGRAM_QUEUE  512 //队列深度
+#define SK_DGRAM_PAGES  ((int)((sizeof(sk_dgram_t) + SK_DGRAM_MAXLEN + PAGE_SIZE - 1) / PAGE_SIZE))//数据报节点实际占用的页数
 
 static uint32_t sk_free(const ksocket_t *s){
     return SKBUF_SIZE - s->rc;
@@ -146,12 +147,12 @@ static int sk_dgram_push_anc(ksocket_t *dst, const char *buf, uint32_t len, cons
         return -EAGAIN;
     }
     if(len > SK_DGRAM_MAXLEN)len = SK_DGRAM_MAXLEN;
-    sk_dgram_t *d = (sk_dgram_t*)Pmm_MallocVirt(1);
+    sk_dgram_t *d = (sk_dgram_t*)Pmm_MallocVirt(SK_DGRAM_PAGES);
     if(!d){
         if(anc)sk_anc_free(anc);
         return -ENOMEM;
     }
-    memset(d, 0, PAGE_SIZE);
+    memset(d, 0, (uint64_t)SK_DGRAM_PAGES * PAGE_SIZE);
     d->len = len;
     memcpy(d->data, buf, (uint64_t)len);
     d->anc = anc;
@@ -190,7 +191,7 @@ static int64_t sk_dgram_pop_anc(ksocket_t *s, char *buf, uint64_t len, char *fro
     }
     if(anc_out)*anc_out = d->anc;
     else if(d->anc)sk_anc_free(d->anc);
-    Pmm_Free((void*)VIRT_TO_PHYS(d), 1);
+    Pmm_Free((void*)VIRT_TO_PHYS(d), SK_DGRAM_PAGES);
     PollWakeAll();
     return (int64_t)n;
 }
@@ -326,7 +327,8 @@ static int64_t sk_write(anon_obj_t *o, const char *buf, uint64_t len){
         ksocket_t *dst = s->peer;
         if(!dst && s->state == SS_CONNECTED && s->path[0])dst = sk_find_named(s->path);
         if(!dst)return (int64_t)(len > SK_DGRAM_MAXLEN ? SK_DGRAM_MAXLEN : len);
-        uint32_t dn = (uint32_t)(len > SK_DGRAM_MAXLEN ? SK_DGRAM_MAXLEN : len);
+        if(len > SK_DGRAM_MAXLEN)return -EMSGSIZE;
+        uint32_t dn = (uint32_t)len;
         sk_anc_t *a = sk_make_cred(dst);
         int r = sk_dgram_push_anc(dst, buf, dn, s->path, a);
         if(r)return r;
@@ -835,7 +837,8 @@ int64_t SockSendMsg(int fd, const char *buf, uint64_t len, const char *ctl, uint
         if(!dst && dst_path && dst_path[0])dst = sk_find_named(dst_path);
         if(!dst && s->state == SS_CONNECTED && s->path[0])dst = sk_find_named(s->path);
         if(!dst){ if(a)sk_anc_free(a); return -EDESTADDRREQ; }
-        uint32_t n = (uint32_t)(len > SK_DGRAM_MAXLEN ? SK_DGRAM_MAXLEN : len);
+        if(len > SK_DGRAM_MAXLEN){ if(a)sk_anc_free(a); return -EMSGSIZE; }
+        uint32_t n = (uint32_t)len;
         if(!a && dst->passcred){
             a = (sk_anc_t*)Pmm_MallocVirt(1);
             if(a)memset(a, 0, PAGE_SIZE);

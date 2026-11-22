@@ -44,6 +44,7 @@ typedef struct elf_load_info {
     uint64_t phnum;        //程序头表项数(AT_PHNUM)
     uint64_t load_base;    //文件偏移0映射到的地址(AT_BASE)
     uint64_t dynamic_addr; //PT_DYNAMIC段地址
+    uint64_t image_end;    //最高PT_LOAD段结束地址
     char     interp[256];  //PT_INTERP解释器路径
 } elf_load_info_t;
 
@@ -132,6 +133,7 @@ static int elf_load(fs_file_t *f, mm_struct *mm, uint64_t preferred_base, elf_lo
         return -1;
     }
     uint64_t load_base = (eh.e_type == ET_DYN) ? (preferred_base & PAGE_MASK) : base_off;
+    uint64_t image_end = 0;//最高PT_LOAD段结束
     //加载PT_LOAD段
     for(uint64_t i = 0; i < eh.e_phnum; i++){
         Elf64_Phdr *ph = (Elf64_Phdr*)((uint8_t*)ph_buf + i * sizeof(Elf64_Phdr));
@@ -150,6 +152,7 @@ static int elf_load(fs_file_t *f, mm_struct *mm, uint64_t preferred_base, elf_lo
         //页对齐映射整段
         uintptr_t map_start = seg_va & PAGE_MASK;
         uint64_t map_end   = (seg_va + ph->p_memsz + PAGE_SIZE - 1) & PAGE_MASK;
+        if(map_end > image_end)image_end = map_end;
         if(vmm_mmap_ex(mm, map_start, map_end - map_start, prot,false)){
             Pmm_Free((void*)VIRT_TO_PHYS((uintptr_t)ph_buf), 1);
             return -1;
@@ -208,6 +211,7 @@ static int elf_load(fs_file_t *f, mm_struct *mm, uint64_t preferred_base, elf_lo
     info->phentsize = eh.e_phentsize;
     info->phnum = eh.e_phnum;
     info->phdr_addr = load_base + eh.e_phoff;
+    info->image_end = image_end;
     return 0;
 }
 
@@ -262,6 +266,11 @@ int do_execve(const char *path, char *const argv[], char *const envp[]){
         return -ENOEXEC;//非合法ELF
     }
     FsClose(&f);//关闭文件
+    //堆起点紧跟程序映像末尾
+    if(info.image_end){
+        new_mm->start_brk = info.image_end;
+        new_mm->brk       = info.image_end;
+    }
     //若有PT_INTERP, 加载动态链接器到同一地址空间, 执行入口改为解释器入口
     uint64_t exec_entry = info.entry;
     uint64_t at_base = 0;

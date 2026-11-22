@@ -946,6 +946,7 @@ static void inode_to_stat(struct inode *i, struct stat *st){
 void FsFillStatFs(struct super_block *sb, kstatfs_t *st){
     if(!st)return;
     memset(st, 0, sizeof(*st));
+    if(sb && sb->s_op && sb->s_op->statfs && sb->s_op->statfs(sb, st) == 0)return;
     st->f_type    = sb ? (long)sb->s_magic : 0x01021994L;
     st->f_bsize   = 4096;
     st->f_frsize  = 4096;
