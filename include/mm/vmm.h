@@ -114,7 +114,6 @@ uintptr_t vmm_find_gap(mm_struct *mm, uintptr_t hint, uint64_t bytes);//找一�
  * @author DeepSeek V4 Pro
  */
 int vmm_map_user_page(mm_struct *mm, uintptr_t vaddr, uintptr_t paddr, uint64_t flags);
-
 vmm_file_t *vmm_file_open(struct fs_file *src);//按已有打开描述再开一份
 vmm_file_t *vmm_file_get(vmm_file_t *vf);//引用计数加一
 void        vmm_file_put(vmm_file_t *vf);//引用计数减一

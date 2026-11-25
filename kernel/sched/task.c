@@ -706,7 +706,8 @@ void schedule(){
         //切换地址空间
         uintptr_t prev_pgd = prev->mm ? (uintptr_t)prev->mm->pgd : (uintptr_t)KERNEL_PML4;
         uintptr_t next_pgd = next->mm ? (uintptr_t)next->mm->pgd : (uintptr_t)KERNEL_PML4;
-        if(prev_pgd != next_pgd)set_cr3(next_pgd);
+        (void)prev_pgd;
+        set_cr3(next_pgd);
         //更新用户任务TSS.rsp0与syscall内核栈顶
         if(next->mm){
             user_kernel_stack_top = (uint64_t)next->kernel_stack + next->stack_size;

@@ -169,13 +169,15 @@ vmm_file_t *vmm_file_open(struct fs_file *src){
 }
 
 vmm_file_t *vmm_file_get(vmm_file_t *vf){
-    if(vf)vf->refs++;
+    if(vf)__sync_fetch_and_add(&vf->refs,1);
     return vf;
 }
 
 void vmm_file_put(vmm_file_t *vf){
     if(!vf)return;
-    if(--vf->refs > 0)return;
+    int left = __sync_fetch_and_sub(&vf->refs,1);
+    if(left <= 0)return;
+    if(left > 1)return;
     //释放文件映射的打开描述
     if(vf->ff && vf->ff->f){
         FilePut(vf->ff->f);
@@ -929,6 +931,7 @@ int vmm_mprotect(mm_struct *mm, uintptr_t vaddr, uint64_t length, uint64_t prot)
         uintptr_t va = start + i * PAGE_SIZE;
         uint64_t *pte = (uint64_t*)get_pte((uintptr_t)mm->pgd, va, 0, 0);
         if (!pte || !pte_is_present(*pte)) continue;//尚未映射的页只更新VMA权限
+        if (*pte & PTE_HUGE) continue;//大页项不改写,否则会变成指向4K页的中间项(保留位)
         uintptr_t paddr = pte_get_paddr(*pte);
         uint64_t keep = *pte & (PTE_COW | PTE_GLOBAL | PTE_SHARED_FILE);
         uint64_t pte_flags = PTE_PRESENT | PTE_USER;

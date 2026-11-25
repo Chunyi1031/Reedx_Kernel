@@ -81,6 +81,7 @@ typedef struct {
 #define NVME_RD64(o)    (*(volatile uint64_t*)(g_nvme.mmio + (o)))                   //读取64位寄存器
 #define NVME_WR64(o,v)  (*(volatile uint64_t*)(g_nvme.mmio + (o)) = (uint64_t)(v))   //写入64位寄存器
 #define NVME_ADMIN_QD 16  //管理队列深度
+#define NVME_IO_POLL_ITERS 1500000  //I/O轮询上限
 
 //门铃
 #define NVME_DB_SQ(y)  (NVME_REG_DBS + 2u * (y) * g_nvme.db_stride)
@@ -137,16 +138,19 @@ static int nvme_ctrl_reset(void){
     NVME_WR32(NVME_REG_INTMC, 0xFFFFFFFFu); //清掉固件留下的挂起中断
     return 0;
 }
+//取一个队列页
+static uint64_t nvme_q_page(uint64_t *slot){
+    if(!*slot)*slot = (uint64_t)Pmm_Malloc(1);
+    if(!*slot)return 0;
+    memset((void*)PHYS_TO_VIRT(*slot), 0, PAGE_SIZE);
+    return *slot;
+}
 //建admin队列
 static int nvme_admin_queue_setup(void){
     //分配admin队列
-    uint64_t asq = (uint64_t)Pmm_Malloc(1);
-    uint64_t acq = (uint64_t)Pmm_Malloc(1);
+    uint64_t asq = nvme_q_page(&g_nvme.asq);
+    uint64_t acq = nvme_q_page(&g_nvme.acq);
     if(!asq || !acq)return -1;
-    memset((void*)PHYS_TO_VIRT(asq), 0, PAGE_SIZE);
-    memset((void*)PHYS_TO_VIRT(acq), 0, PAGE_SIZE);
-    g_nvme.asq = asq;
-    g_nvme.acq = acq;
     g_nvme.sq_tail  = 0;
     g_nvme.cq_head  = 0;
     g_nvme.cq_phase = 1;
@@ -273,9 +277,8 @@ static int nvme_admin_submit(nvme_sqe_t *sqe){
 
 //创建I/O完成队列(0x05)
 static int nvme_create_io_cq(void){
-    uint64_t cq = (uint64_t)Pmm_Malloc(1);
+    uint64_t cq = nvme_q_page(&g_nvme.iocq);
     if(!cq)return -1;
-    memset((void*)PHYS_TO_VIRT(cq), 0, PAGE_SIZE);
     nvme_sqe_t sqe;
     memset(&sqe, 0, sizeof(sqe));
     sqe.opcode = NVME_ADMIN_CREATE_CQ;
@@ -291,9 +294,8 @@ static int nvme_create_io_cq(void){
 }
 //创建I/O提交队列(0x01)
 static int nvme_create_io_sq(void){
-    uint64_t sq = (uint64_t)Pmm_Malloc(1);
+    uint64_t sq = nvme_q_page(&g_nvme.iosq);
     if(!sq)return -1;
-    memset((void*)PHYS_TO_VIRT(sq), 0, PAGE_SIZE);
     nvme_sqe_t sqe;
     memset(&sqe, 0, sizeof(sqe));
     sqe.opcode = NVME_ADMIN_CREATE_SQ;
@@ -315,8 +317,17 @@ static int nvme_io_queues_setup(void){
     return 0;
 }
 
+//控制器卡死后复位并重建队列
+static int nvme_io_recover(void){
+    g_nvme.ioq_ready = 0;
+    if(nvme_ctrl_reset())return -1;
+    if(nvme_admin_queue_setup())return -1;
+    if(nvme_ctrl_enable())return -1;
+    return nvme_io_queues_setup();
+}
+
 //提交一条I/O命令到SQ1/CQ1
-static int nvme_io_submit(nvme_sqe_t *sqe){
+static int nvme_io_submit_raw(nvme_sqe_t *sqe){
     //命令ID
     g_nvme.cid++;
     if(!g_nvme.cid)g_nvme.cid++;
@@ -332,7 +343,9 @@ static int nvme_io_submit(nvme_sqe_t *sqe){
     volatile nvme_cqe_t *cq = (volatile nvme_cqe_t*)PHYS_TO_VIRT(g_nvme.iocq);
     uint32_t i = g_nvme.iocq_head & (NVME_IO_QD - 1);
     int r = -3;
-    for(uint32_t t = 0; t < 200000; t++){
+    uint32_t t = 0;
+    uint64_t tsc0 = rdtsc();
+    for(t = 0; t < NVME_IO_POLL_ITERS; t++){
         uint16_t st = cq[i].status;
         if(st == 0xFFFF)break;//设备消失
         if((st & 1) == g_nvme.iocq_phase){
@@ -350,8 +363,9 @@ static int nvme_io_submit(nvme_sqe_t *sqe){
         }
         NVME_POLL_DELAY(t);
     }
-    if(r == -3)printk(PRINTK_ERR"NVMe: io cmd 0x%x timeout sqtail=%u cqhead=%u csts=0x%x",
-                      sqe->opcode, g_nvme.iosq_tail, g_nvme.iocq_head, NVME_RD32(NVME_REG_CSTS));
+    if(r == -3)printk(PRINTK_ERR"NVMe: io cmd 0x%x timeout sqtail=%u cqhead=%u csts=0x%x t=%u dt=%lu st=%x",
+                      sqe->opcode, g_nvme.iosq_tail, g_nvme.iocq_head, NVME_RD32(NVME_REG_CSTS),
+                      t, (unsigned long)(rdtsc() - tsc0), (unsigned)cq[i].status);
     g_nvme.iocq_head++;
     if(g_nvme.iocq_head >= NVME_IO_QD){
         g_nvme.iocq_head = 0;
@@ -359,6 +373,14 @@ static int nvme_io_submit(nvme_sqe_t *sqe){
     }
     NVME_WR32(NVME_DB_CQ(NVME_IO_QID), g_nvme.iocq_head);
     return r;
+}
+
+//提交I/O命令,控制器卡死时复位队列并重试一次
+static int nvme_io_submit(nvme_sqe_t *sqe){
+    int r = nvme_io_submit_raw(sqe);
+    if(r != -3)return r;
+    if(nvme_io_recover())return r;
+    return nvme_io_submit_raw(sqe);
 }
 
 //IDENTIFY Controller

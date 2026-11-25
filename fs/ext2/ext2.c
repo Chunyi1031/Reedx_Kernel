@@ -229,6 +229,13 @@ static void ext2_meta_set(ext2_sb_info_t *s, uint32_t blk){
     s->meta_blk = blk;
 }
 
+//把块读进meta_buf并记下块号
+static int ext2_mload(ext2_sb_info_t *s, uint32_t blk){
+    if(ext2_read_block(s, blk, s->meta_buf))return -EIO;
+    s->meta_blk = blk;
+    return 0;
+}
+
 //读第 group 个块组描述符(走内存副本)
 static int ext2_read_group_desc(ext2_sb_info_t *s, uint32_t group, ext2_group_desc_t *out){
     if(s->gdt && group < s->nr_groups){
@@ -824,7 +831,7 @@ static uint32_t ext2_bmap_alloc(struct inode *inode, uint32_t blkno, int zero){
             ii->i_block[12] = blk;
             inode->i_blocks += per;
         }
-        if(ext2_read_block(s, ii->i_block[12], s->meta_buf))return 0;
+        if(ext2_mload(s, ii->i_block[12]))return 0;
         uint32_t *ib = (uint32_t*)s->meta_buf;
         if(!ib[blkno]){
             uint32_t blk = ext2_alloc_block(s, 0, zero);
@@ -845,7 +852,7 @@ static uint32_t ext2_bmap_alloc(struct inode *inode, uint32_t blkno, int zero){
             ii->i_block[13] = blk;
             inode->i_blocks += per;
         }
-        if(ext2_read_block(s, ii->i_block[13], s->meta_buf))return 0;
+        if(ext2_mload(s, ii->i_block[13]))return 0;
         uint32_t *l1 = (uint32_t*)s->meta_buf;
         uint32_t i1 = blkno / ptrs, i2 = blkno % ptrs;
         if(!l1[i1]){
@@ -857,7 +864,7 @@ static uint32_t ext2_bmap_alloc(struct inode *inode, uint32_t blkno, int zero){
             inode->i_blocks += per;
         }
         uint32_t mid = l1[i1];
-        if(ext2_read_block(s, mid, s->meta_buf))return 0;
+        if(ext2_mload(s, mid))return 0;
         uint32_t *l2 = (uint32_t*)s->meta_buf;
         if(!l2[i2]){
             uint32_t blk = ext2_alloc_block(s, 0, zero);
@@ -878,7 +885,7 @@ static uint32_t ext2_bmap_alloc(struct inode *inode, uint32_t blkno, int zero){
             ii->i_block[14] = blk;
             inode->i_blocks += per;
         }
-        if(ext2_read_block(s, ii->i_block[14], s->meta_buf))return 0;
+        if(ext2_mload(s, ii->i_block[14]))return 0;
         uint32_t *l1 = (uint32_t*)s->meta_buf;
         uint32_t i1 = blkno / (ptrs * ptrs);
         if(!l1[i1]){
@@ -890,7 +897,7 @@ static uint32_t ext2_bmap_alloc(struct inode *inode, uint32_t blkno, int zero){
             inode->i_blocks += per;
         }
         uint32_t mid1 = l1[i1];
-        if(ext2_read_block(s, mid1, s->meta_buf))return 0;
+        if(ext2_mload(s, mid1))return 0;
         uint32_t *l2 = (uint32_t*)s->meta_buf;
         uint32_t i2 = (blkno / ptrs) % ptrs;
         if(!l2[i2]){
@@ -902,7 +909,7 @@ static uint32_t ext2_bmap_alloc(struct inode *inode, uint32_t blkno, int zero){
             inode->i_blocks += per;
         }
         uint32_t mid2 = l2[i2];
-        if(ext2_read_block(s, mid2, s->meta_buf))return 0;
+        if(ext2_mload(s, mid2))return 0;
         uint32_t *l3 = (uint32_t*)s->meta_buf;
         uint32_t i3 = blkno % ptrs;
         if(!l3[i3]){
@@ -1089,7 +1096,7 @@ static _Bool ext2_release_tree(ext2_sb_info_t *s, struct inode *inode,
                                uint32_t blk, uint32_t level, uint32_t lo, uint32_t hi){
     uint32_t ptrs = s->ptrs;
     uint32_t per  = s->block_size / 512;//一个块算几个 512 字节
-    if(ext2_read_block(s, blk, s->meta_buf))return false;
+    if(ext2_mload(s, blk))return false;
     if(level == 1){//叶子层: 指针直接指向数据块
         uint32_t *p = (uint32_t*)s->meta_buf;
         _Bool all_free = true;
@@ -1107,7 +1114,7 @@ static _Bool ext2_release_tree(ext2_sb_info_t *s, struct inode *inode,
     uint32_t span = 1;//每个孩子覆盖多少个叶子
     for(uint32_t k = 1;k < level;k ++)span *= ptrs;
     for(uint32_t a = 0;a < ptrs;a ++){
-        if(ext2_read_block(s, blk, s->meta_buf))return false;//每轮重读, 递归会用掉 meta_buf
+        if(ext2_mload(s, blk))return false;//每轮重读, 递归会用掉 meta_buf
         uint32_t child = ((uint32_t*)s->meta_buf)[a];
         if(!child)continue;
         uint32_t clo = a * span, chi = clo + span;//这个孩子覆盖的范围
@@ -1117,13 +1124,13 @@ static _Bool ext2_release_tree(ext2_sb_info_t *s, struct inode *inode,
         if(ext2_release_tree(s, inode, child, level - 1, sub_lo, sub_hi)){
             ext2_free_block(s, child);//孩子空了就一起放掉
             if(inode->i_blocks >= per)inode->i_blocks -= per;
-            if(ext2_read_block(s, blk, s->meta_buf))return false;//重读父块再清指针
+            if(ext2_mload(s, blk))return false;//重读父块再清指针
             ((uint32_t*)s->meta_buf)[a] = 0;
             if(ext2_write_block(s, blk, s->meta_buf))return false;
             ext2_meta_set(s, blk);
         }
     }
-    if(ext2_read_block(s, blk, s->meta_buf))return false;
+    if(ext2_mload(s, blk))return false;
     uint32_t *p = (uint32_t*)s->meta_buf;
     for(uint32_t a = 0;a < ptrs;a ++)if(p[a])return false;//还有孩子就是没空
     return true;

@@ -10,10 +10,13 @@
 #include <print.h>
 #include <boot.h>
 
+extern char __bss_end[];
 OS_MEMORY_DESCRIPTOR* MemDescAddr = NULL;
 int MemDescNum = 0;
 uint64_t MemDescSize = 0;
 static uintptr_t memdesc_phys_base = 0;//MemDesc 区域物理基址（用于与 UEFI 物理地址比较）
+static uintptr_t kernel_phys_start = 0;//内核镜像物理起始
+static uintptr_t kernel_phys_end = 0;//内核镜像物理上界
 
 //检查内存映射
 static int CheckMemoryMap(UEFI_MEMORY_MAP* MemoryMap){
@@ -67,8 +70,11 @@ int Init_Physical_Memory_Manager() {
         early_printk("Physical Memory Manager initialization failed: UEFI Memory Map not found\n");
         return 1;
     }
-    memdesc_phys_base = SYSTEM_BootParam->KernelAddress + SYSTEM_BootParam->KernelSize;
-    memdesc_phys_base = (memdesc_phys_base + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
+    kernel_phys_start = SYSTEM_BootParam->KernelAddress;
+    kernel_phys_end = kernel_phys_start + SYSTEM_BootParam->KernelSize;
+    if(VIRT_TO_PHYS((uintptr_t)__bss_end) > kernel_phys_end)kernel_phys_end = VIRT_TO_PHYS((uintptr_t)__bss_end);
+    kernel_phys_end = (kernel_phys_end + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
+    memdesc_phys_base = kernel_phys_end;
     MemDescAddr = (OS_MEMORY_DESCRIPTOR*)memdesc_phys_base;
     if (!MemDescAddr) {
         print_error();
@@ -150,8 +156,8 @@ int Init_Physical_Memory_Manager() {
     {
         uintptr_t starts[2];
         uint64_t sizes[2];
-        starts[0] = SYSTEM_BootParam->KernelAddress;
-        sizes[0]  = SYSTEM_BootParam->KernelSize;
+        starts[0] = kernel_phys_start;
+        sizes[0]  = kernel_phys_end - kernel_phys_start;
         starts[1] = SYSTEM_BootParam->KernelStackAddress;
         sizes[1]  = SYSTEM_BootParam->KernelStackSize;
         for(int r = 0; r < 2; r ++){

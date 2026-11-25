@@ -3308,7 +3308,7 @@ static long sys_mmap(long addr, long length, long prot, long flags, long fd, lon
 	if(ff && !ff->anon){
 		if(vmm_mmap_vma(current_task->mm, vaddr, (uint64_t)length, vm_flags))return -ENOMEM;
 		vm_area_t *vma = find_vma(current_task->mm, vaddr);
-		if(!vma){
+		if(!vma || vma->vm_start != vaddr || vma->vm_end != vaddr + bytes){
 			vmm_munmap(current_task->mm, vaddr, (uint64_t)length);
 			return -ENOMEM;
 		}
