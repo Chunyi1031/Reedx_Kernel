@@ -22,6 +22,7 @@ static uint32_t g_dc_limit = DCACHE_DEFAULT_MAX;
 static spinlock_t g_dc_lock = {0};
 static int g_dc_ready;
 static uint64_t g_st_alloc,g_st_free,g_st_hit,g_st_miss;
+static uint32_t g_dc_bad_head;//子链头损坏计数
 
 #define d_entry(node) ((struct dentry*)((uintptr_t)(node) - __builtin_offsetof(struct dentry, d_hash)))
 #define lru_entry(node) ((struct dentry*)((uintptr_t)(node) - __builtin_offsetof(struct dentry, d_lru)))
@@ -104,6 +105,16 @@ struct dentry *d_alloc(struct dentry *parent, const char *name){
     if(parent){
         uint64_t flags;
         spin_lock_irqsave(&g_dc_lock, flags);
+        //父目录的子链头必须自指,被写坏时重建
+        if(!parent->d_subdirs.prev || !parent->d_subdirs.next){
+            if(g_dc_bad_head < 4){
+                g_dc_bad_head ++;
+                printk(PRINTK_ERR"vfs: bad d_subdirs on %p nptr=%p nlen=%u cnt=%u parent=%p new=%s",
+                       (void*)parent, (void*)parent->d_name, parent->d_name_len,
+                       parent->d_count, (void*)parent->d_parent, name);
+            }
+            parent->d_subdirs.prev = parent->d_subdirs.next = &parent->d_subdirs;
+        }
         l_add_tail(&d->d_child, &parent->d_subdirs);
         spin_unlock_irqrestore(&g_dc_lock, flags);
     }

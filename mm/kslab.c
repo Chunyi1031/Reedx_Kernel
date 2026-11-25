@@ -14,6 +14,7 @@
 #define KSLAB_MAX_CACHES  16            //最多注册缓存数
 #define KSLAB_ALIGN       16            //对象对齐
 #define KSLAB_PAGE_MAGIC  0x534C4142u   //"SLAB"
+#define KSLAB_BMAP_WORDS  8u            //对象占用位图字数(256位)
 
 //页内头部，放在页起始处
 typedef struct kslab_page {
@@ -22,6 +23,7 @@ typedef struct kslab_page {
     struct kmem_cache *kg_cache;   //所属缓存
     void              *kg_free;    //页内空闲对象链
     struct list_node   kg_node;
+    uint32_t           kg_bmap[KSLAB_BMAP_WORDS];//对象占用位图
 } kslab_page_t;
 //缓存描述符
 struct kmem_cache {
@@ -70,40 +72,41 @@ struct kmem_cache *KslabCreate(const char *name, uint32_t obj_size){
     if(!obj_size)obj_size = 1;
     obj_size = (obj_size + KSLAB_ALIGN - 1) & ~(uint32_t)(KSLAB_ALIGN - 1);//按16字节对齐
     uint32_t hdr = (uint32_t)((sizeof(kslab_page_t) + KSLAB_ALIGN - 1) & ~(uint32_t)(KSLAB_ALIGN - 1));
+    int err = 0;
+    struct kmem_cache *ret = NULL;
+    uint64_t flags;
+    spin_lock_irqsave(&g_kslab_lock, flags);
     //已存在同样大小的缓存就复用
     for(struct kmem_cache *c = g_caches;c;c = c->kc_next){
-        if(c->kc_obj_size == obj_size)return c;
+        if(c->kc_obj_size == obj_size){ ret = c; break; }
     }
-    //缓存数检查
-    if(g_nr_caches >= KSLAB_MAX_CACHES){
-        printk(PRINTK_ERR"kslab:The number of caches has reached the maximum(%d)", KSLAB_MAX_CACHES);
-        return NULL;
+    if(!ret){
+        if(g_nr_caches >= KSLAB_MAX_CACHES)err = 1;//缓存数已满
+        else if(hdr + obj_size > PAGE_SIZE)err = 2;//对象太大
+        else if((PAGE_SIZE - hdr) / obj_size == 0)err = 2;
+        else{
+            struct kmem_cache *c = &g_cache_pool[g_nr_caches ++];//从池中取一个缓存
+            //初始化缓存描述符
+            memset(c, 0, sizeof(*c));
+            int i = 0;
+            if(name)for(;name[i] && i < (int)sizeof(c->kc_name) - 1;i ++)c->kc_name[i] = name[i];
+            c->kc_obj_size = obj_size;
+            c->kc_hdr_size = hdr;
+            c->kc_objs_per_page = (PAGE_SIZE - hdr) / obj_size;
+            if(c->kc_objs_per_page > KSLAB_BMAP_WORDS * 32u)c->kc_objs_per_page = KSLAB_BMAP_WORDS * 32u;
+            c->kc_partial.prev = &c->kc_partial;
+            c->kc_partial.next = &c->kc_partial;
+            c->kc_full.prev = &c->kc_full;
+            c->kc_full.next = &c->kc_full;
+            c->kc_next = g_caches;
+            g_caches = c;
+            ret = c;
+        }
     }
-    //对象大小检查
-    if(hdr + obj_size > PAGE_SIZE){
-        printk(PRINTK_ERR"kslab:Object is too large(%u bytes)", obj_size);
-        return NULL;
-    }
-    struct kmem_cache *c = &g_cache_pool[g_nr_caches++];//从池中取一个缓存
-    //初始化缓存描述符
-    memset(c, 0, sizeof(*c));
-    int i = 0;
-    if(name)for(;name[i] && i < (int)sizeof(c->kc_name) - 1;i ++)c->kc_name[i] = name[i];
-    c->kc_obj_size = obj_size;
-    c->kc_hdr_size = hdr;
-    c->kc_objs_per_page = (PAGE_SIZE - hdr) / obj_size;
-    if(!c->kc_objs_per_page){
-        printk(PRINTK_ERR"kslab:Object is too large(%u bytes)", obj_size);
-        g_nr_caches --;
-        return NULL;
-    }
-    c->kc_partial.prev = &c->kc_partial;
-    c->kc_partial.next = &c->kc_partial;
-    c->kc_full.prev = &c->kc_full;
-    c->kc_full.next = &c->kc_full;
-    c->kc_next = g_caches;
-    g_caches = c;
-    return c;
+    spin_unlock_irqrestore(&g_kslab_lock, flags);
+    if(err == 1)printk(PRINTK_ERR"kslab:The number of caches has reached the maximum(%d)", KSLAB_MAX_CACHES);
+    if(err == 2)printk(PRINTK_ERR"kslab:Object is too large(%u bytes)", obj_size);
+    return ret;
 }
 
 //新开一页并切成对象
@@ -152,6 +155,16 @@ void *KslabAlloc(struct kmem_cache *c){
     pg->kg_free = *(void**)obj;
     pg->kg_inuse ++;
     c->kc_free --;
+    //置占用位
+    {
+        uint32_t idx = (uint32_t)(((uintptr_t)obj - ((uintptr_t)pg + c->kc_hdr_size)) / c->kc_obj_size);
+        if(idx < KSLAB_BMAP_WORDS * 32u){
+            uint32_t m = 1u << (idx & 31u);
+            if(pg->kg_bmap[idx >> 5] & m)
+                printk(PRINTK_ERR"kslab:%s alloc of busy object %p", c->kc_name, obj);
+            else pg->kg_bmap[idx >> 5] |= m;
+        }
+    }
     if(!pg->kg_free){//这页满了, 挪到 full 链
         slab_list_del(&pg->kg_node);
         slab_list_add_tail(&pg->kg_node, &c->kc_full);
@@ -173,8 +186,20 @@ void KslabFree(struct kmem_cache *c, void *obj){
     spin_lock_irqsave(&g_kslab_lock, flags);
     if(pg->kg_magic != KSLAB_PAGE_MAGIC || pg->kg_cache != c){
         spin_unlock_irqrestore(&g_kslab_lock, flags);
-        printk(PRINTK_ERR"kslab:Released object %p that does not belong to %s", obj, c->kc_name);
+        printk(PRINTK_ERR"kslab:Released object %p that does not belong to %s (magic=%x cache=%p)",
+               obj, c->kc_name, (unsigned)pg->kg_magic, (void*)pg->kg_cache);
         return;
+    }
+    //清占用位, 位已是0说明重复释放
+    {
+        uint32_t idx = (uint32_t)(((uintptr_t)obj - ((uintptr_t)pg + c->kc_hdr_size)) / c->kc_obj_size);
+        if(idx >= KSLAB_BMAP_WORDS * 32u || !(pg->kg_bmap[idx >> 5] & (1u << (idx & 31u)))){
+            spin_unlock_irqrestore(&g_kslab_lock, flags);
+            printk(PRINTK_ERR"kslab:%s double free of object %p (idx=%u inuse=%u)",
+                   c->kc_name, obj, (unsigned)idx, (unsigned)pg->kg_inuse);
+            return;
+        }
+        pg->kg_bmap[idx >> 5] &= ~(1u << (idx & 31u));
     }
     int was_full = (pg->kg_free == NULL);
     *(void**)obj = pg->kg_free;

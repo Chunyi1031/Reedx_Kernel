@@ -344,7 +344,7 @@ int sb_bread(bdev_t *bd, uint64_t block, buffer_head_t *bh){
         spin_lock_irqsave(&g_bc_lock, flags);
         bc_put_free(bp);
         spin_unlock_irqrestore(&g_bc_lock, flags);
-        printk(PRINTK_ERR"bcache: 无法分配缓存页");
+        printk(PRINTK_ERR"bcache: cannot allocate cache page");
         return -1;
     }
 

@@ -210,6 +210,24 @@ static void tty_scroll_page(uint32_t bg){
     tty_scroll_region(g_scroll_top,tty_bot_row(),bg);
 }
 
+static void tty_reverse_index(void){
+    if(!TTY_ScreenEnabled)return;
+    if(!ScreenFbMapped())return;
+    int top = g_scroll_top;
+    int bot = tty_bot_row();
+    if((int)TTY_PrintRow > top){
+        TTY_PrintRow --;
+        return;
+    }
+    FbScrollDown(top * TTY_CELL_H,(bot + 1) * TTY_CELL_H,TTY_CELL_H,TTY_EffectiveBg());
+}
+
+static void tty_index(void){
+    if(!TTY_ScreenEnabled)return;
+    if((int)TTY_PrintRow < tty_bot_row())TTY_PrintRow ++;
+    else tty_scroll_page(TTY_EffectiveBg());
+}
+
 //光标定位
 static void ansi_cursor_set(int col,int row){
     if(col < 0)col = 0;
@@ -378,6 +396,46 @@ static void ansi_csi_dispatch(char final){
         if(n2 > 0)tty_fill_cells((uint16_t)c,TTY_PrintRow,(uint16_t)(c + n2 - 1),TTY_PrintRow,TTY_EffectiveBg());
         break;
     }
+    case 'L':{//IL: 从光标行起插入若干空行
+        int top = TTY_PrintRow * TTY_CELL_H;
+        int bot = (tty_bot_row() + 1) * TTY_CELL_H;
+        int dy  = a0 * TTY_CELL_H;
+        if(top < bot && dy > 0){
+            if(dy > bot - top)dy = bot - top;
+            FbScrollDown(top,bot,dy,TTY_EffectiveBg());
+        }
+        break;
+    }
+    case 'M':{//DL: 删除从光标行起的若干行
+        int top = TTY_PrintRow * TTY_CELL_H;
+        int bot = (tty_bot_row() + 1) * TTY_CELL_H;
+        int dy  = a0 * TTY_CELL_H;
+        if(top < bot && dy > 0){
+            if(dy > bot - top)dy = bot - top;
+            FbScrollUp(top,bot - dy,dy,TTY_EffectiveBg());
+        }
+        break;
+    }
+    case 'S':{//SU: 滚动区整体上滚
+        int top = g_scroll_top * TTY_CELL_H;
+        int bot = (tty_bot_row() + 1) * TTY_CELL_H;
+        int dy  = a0 * TTY_CELL_H;
+        if(top < bot && dy > 0){
+            if(dy > bot - top)dy = bot - top;
+            FbScrollUp(top,bot - dy,dy,TTY_EffectiveBg());
+        }
+        break;
+    }
+    case 'T':{//SD: 滚动区整体下滚
+        int top = g_scroll_top * TTY_CELL_H;
+        int bot = (tty_bot_row() + 1) * TTY_CELL_H;
+        int dy  = a0 * TTY_CELL_H;
+        if(top < bot && dy > 0){
+            if(dy > bot - top)dy = bot - top;
+            FbScrollDown(top,bot,dy,TTY_EffectiveBg());
+        }
+        break;
+    }
     case 'r':{
         int top = (g_ansi_np > 0 && g_ansi_p[0] > 0) ? g_ansi_p[0] : 1;
         int bot = (g_ansi_np > 1 && g_ansi_p[1] > 0) ? g_ansi_p[1] : (int)tty_rows();
@@ -407,6 +465,9 @@ static _Bool ansi_feed(char c){
         if(c == '!'){ g_ansi_state = ANSI_DECSTR; return true; }//DECSTR软复位
         if(c == '7'){ g_ansi_save_col = TTY_PrintCol; g_ansi_save_row = TTY_PrintRow; g_ansi_saved = true; g_ansi_state = ANSI_IDLE; return true; }
         if(c == '8'){ if(g_ansi_saved)ansi_cursor_set(g_ansi_save_col,g_ansi_save_row); g_ansi_state = ANSI_IDLE; return true; }
+        if(c == 'M'){ tty_reverse_index(); g_ansi_state = ANSI_IDLE; return true; }//RI
+        if(c == 'D'){ tty_index(); g_ansi_state = ANSI_IDLE; return true; }//IND
+        if(c == 'E'){ tty_index(); TTY_PrintCol = 0; g_ansi_state = ANSI_IDLE; return true; }//NEL
         if(c == 'c'){ TTY_Clear(); ansi_cursor_set(0,0); g_ansi_state = ANSI_IDLE; return true; }
         g_ansi_state = ANSI_IDLE;//未知的两字节序列: 丢弃
         return true;
@@ -546,7 +607,9 @@ static void tty_dsr_feed(uint8_t c){
     }
     if(g_dsr_len == 3 && c == 'n'){
         g_dsr_len = 0;
-        Kbd_Push("\033[1;1R", 6);
+        char buf[20];
+        int n = sprintf(buf,"\033[%u;%uR",(unsigned)TTY_PrintRow + 1,(unsigned)TTY_PrintCol + 1);
+        if(n > 0)Kbd_Push(buf,n);
         return;
     }
     g_dsr_len = 0;

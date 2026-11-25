@@ -20,6 +20,7 @@
 typedef struct cred {
     uint32_t uid,euid,suid;//真实/有效/保存的用户ID
     uint32_t gid,egid,sgid;//真实/有效/保存的组ID
+    uint32_t fsuid,fsgid;//文件系统检查用的用户ID/组ID
     uint32_t umask;//新建文件时屏蔽掉的权限位
     uint32_t ngroups;//附加组个数
     uint32_t groups[CRED_NGROUPS_MAX];//附加组列表
@@ -38,5 +39,7 @@ int CredSetReUid(cred_t *c, uint32_t ruid, uint32_t euid);//setreuid(2)
 int CredSetReGid(cred_t *c, uint32_t rgid, uint32_t egid);//setregid(2)
 int CredSetResUid(cred_t *c, uint32_t ruid, uint32_t euid, uint32_t suid);//setresuid(2)
 int CredSetResGid(cred_t *c, uint32_t rgid, uint32_t egid, uint32_t sgid);//setresgid(2)
+uint32_t CredSetFsUid(cred_t *c, uint32_t uid);//setfsuid(2)
+uint32_t CredSetFsGid(cred_t *c, uint32_t gid);//setfsgid(2)
 
 #endif

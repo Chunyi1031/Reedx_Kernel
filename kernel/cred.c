@@ -13,6 +13,7 @@
 void CredRoot(cred_t *c){
     c->uid = c->euid = c->suid = CRED_ROOT_ID;
     c->gid = c->egid = c->sgid = CRED_ROOT_ID;
+    c->fsuid = c->fsgid = CRED_ROOT_ID;
     c->umask = CRED_UMASK_DEF;
     c->ngroups = 0;
 }
@@ -54,11 +55,13 @@ int CredSetUid(cred_t *c, uint32_t uid){
     //root权限，三份一起改
     if(CredIsRoot(c)){
         c->uid = c->euid = c->suid = uid;
+        c->fsuid = uid;
         return 0;
     }
     //普通用户，把有效ID换成自己的真实ID或保存ID
     if(uid == c->uid || uid == c->suid){
         c->euid = uid;
+        c->fsuid = uid;
         return 0;
     }
     return -EPERM;
@@ -67,10 +70,12 @@ int CredSetUid(cred_t *c, uint32_t uid){
 int CredSetGid(cred_t *c, uint32_t gid){
     if(CredIsRoot(c)){
         c->gid = c->egid = c->sgid = gid;
+        c->fsgid = gid;
         return 0;
     }
     if(gid == c->gid || gid == c->sgid){
         c->egid = gid;
+        c->fsgid = gid;
         return 0;
     }
     return -EPERM;
@@ -83,7 +88,10 @@ int CredSetReUid(cred_t *c, uint32_t ruid, uint32_t euid){
     //目标ID不为-1时修改
     if(ruid != CRED_NO_CHANGE)c->uid = ruid;
     if(euid != CRED_NO_CHANGE)c->euid = euid;
-    if(ruid != CRED_NO_CHANGE || euid != CRED_NO_CHANGE)c->suid = c->euid;//改过就重记保存ID
+    if(ruid != CRED_NO_CHANGE || euid != CRED_NO_CHANGE){
+        c->suid = c->euid;//改过就重记保存ID
+        c->fsuid = c->euid;
+    }
     return 0;
 }
 
@@ -92,7 +100,10 @@ int CredSetReGid(cred_t *c, uint32_t rgid, uint32_t egid){
     if(egid != CRED_NO_CHANGE && !CredMaySetId(c, egid))return -EPERM;
     if(rgid != CRED_NO_CHANGE)c->gid = rgid;
     if(egid != CRED_NO_CHANGE)c->egid = egid;
-    if(rgid != CRED_NO_CHANGE || egid != CRED_NO_CHANGE)c->sgid = c->egid;
+    if(rgid != CRED_NO_CHANGE || egid != CRED_NO_CHANGE){
+        c->sgid = c->egid;
+        c->fsgid = c->egid;
+    }
     return 0;
 }
 
@@ -105,6 +116,7 @@ int CredSetResUid(cred_t *c, uint32_t ruid, uint32_t euid, uint32_t suid){
     if(ruid != CRED_NO_CHANGE)c->uid  = ruid;
     if(euid != CRED_NO_CHANGE)c->euid = euid;
     if(suid != CRED_NO_CHANGE)c->suid = suid;
+    if(ruid != CRED_NO_CHANGE || euid != CRED_NO_CHANGE || suid != CRED_NO_CHANGE)c->fsuid = c->euid;
     return 0;
 }
 
@@ -115,7 +127,22 @@ int CredSetResGid(cred_t *c, uint32_t rgid, uint32_t egid, uint32_t sgid){
     if(rgid != CRED_NO_CHANGE)c->gid  = rgid;
     if(egid != CRED_NO_CHANGE)c->egid = egid;
     if(sgid != CRED_NO_CHANGE)c->sgid = sgid;
+    if(rgid != CRED_NO_CHANGE || egid != CRED_NO_CHANGE || sgid != CRED_NO_CHANGE)c->fsgid = c->egid;
     return 0;
+}
+
+uint32_t CredSetFsUid(cred_t *c, uint32_t uid){
+    if(!c)return (uint32_t)-1;
+    uint32_t old = c->fsuid;
+    if(CredIsRoot(c) || uid == c->uid || uid == c->euid || uid == c->suid || uid == c->fsuid)c->fsuid = uid;
+    return old;
+}
+
+uint32_t CredSetFsGid(cred_t *c, uint32_t gid){
+    if(!c)return (uint32_t)-1;
+    uint32_t old = c->fsgid;
+    if(CredIsRoot(c) || gid == c->gid || gid == c->egid || gid == c->sgid || gid == c->fsgid)c->fsgid = gid;
+    return old;
 }
 
 int CredCheckAccess(const cred_t *c, uint16_t mode, uint32_t i_uid, uint32_t i_gid, int mask){

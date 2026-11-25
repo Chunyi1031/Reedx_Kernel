@@ -387,8 +387,8 @@ int do_execve(const char *path, char *const argv[], char *const envp[]){
     t->mm = new_mm;
     set_cr3((uintptr_t)new_mm->pgd);
     mmput(old_mm);
-    if(set_euid)t->cred.euid = t->cred.suid = xuid;
-    if(set_egid)t->cred.egid = t->cred.sgid = xgid;
+    if(set_euid)t->cred.euid = t->cred.suid = t->cred.fsuid = xuid;
+    if(set_egid)t->cred.egid = t->cred.sgid = t->cred.fsgid = xgid;
     //清除FS基址(竞态修复: 字段与MSR必须原子更新)
     cli();
     t->fs_base = 0;

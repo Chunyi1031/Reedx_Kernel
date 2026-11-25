@@ -2948,6 +2948,26 @@ static long sys_setresgid(long rgid, long egid, long sgid, long a4, long a5, lon
 }
 
 /*
+ * int setfsuid(uid_t uid)
+ * 设置文件系统检查用的用户ID
+ */
+static long sys_setfsuid(long uid, long a2, long a3, long a4, long a5, long a6){
+   (void)a2; (void)a3; (void)a4; (void)a5; (void)a6;
+   if(!current_task)return -EPERM;
+   return (long)CredSetFsUid(&current_task->cred, (uint32_t)uid);
+}
+
+/*
+ * int setfsgid(gid_t gid)
+ * 设置文件系统检查用的组ID
+ */
+static long sys_setfsgid(long gid, long a2, long a3, long a4, long a5, long a6){
+   (void)a2; (void)a3; (void)a4; (void)a5; (void)a6;
+   if(!current_task)return -EPERM;
+   return (long)CredSetFsGid(&current_task->cred, (uint32_t)gid);
+}
+
+/*
  * pid_t wait4(pid_t pid, int *wstatus, int options, struct rusage *ru)
  * 等待子进程退出并回收其资源
  */
@@ -3579,8 +3599,13 @@ static long sk_copy_path(long uaddr, long addrlen, char *out, int outsz){
 	if(ka.sun_family != AF_UNIX)return -EAFNOSUPPORT;
 	int len = (int)n - (int)sizeof(uint16_t);
 	if(len <= 0)return -EINVAL;
-	if(len > outsz - 1)len = outsz - 1;
+	if(len > outsz - 2)len = outsz - 2;
 	memcpy(out,ka.sun_path,(unsigned long)len);
+	if(len > 1 && out[0] == '\0'){
+		for(int i = 1; i < len; i ++)out[i - 1] = out[i];
+		out[0] = '@';
+		len --;
+	}
 	out[len] = 0;
 	return 0;
 }
@@ -4249,6 +4274,8 @@ void InitSyscall(void){
 	syscall_table[SYS_REBOOT]	  = sys_reboot;
 	syscall_table[SYS_GETRESUID] = sys_getresuid;
 	syscall_table[SYS_GETRESGID] = sys_getresgid;
+	syscall_table[SYS_SETFSUID]  = sys_setfsuid;
+	syscall_table[SYS_SETFSGID]  = sys_setfsgid;
 	syscall_table[SYS_PPOLL] = sys_ppoll;
 	syscall_table[SYS_MADVISE] = sys_noop_ok;
 	syscall_table[SYS_RT_TGSIGQUEUEINFO] = sys_tgkill;

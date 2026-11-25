@@ -536,7 +536,7 @@ int SockConnect(int fd, const char *path){
     if(!path || !path[0])return -EINVAL;
     if(c->type == SOCK_DGRAM){
         ksocket_t *d = sk_find_named(path);
-        if(!d)return -ENOENT;
+        if(!d)return (path[0] == '@') ? -ECONNREFUSED : -ENOENT;
         int n = (int)strlen(path);
         if(n > SK_NAME_MAX - 1)n = SK_NAME_MAX - 1;
         memcpy(c->path, path, (uint64_t)n);
@@ -548,7 +548,7 @@ int SockConnect(int fd, const char *path){
         return 0;
     }
     ksocket_t *l = sk_find_named(path);
-    if(!l)return -ENOENT;
+    if(!l)return (path[0] == '@') ? -ECONNREFUSED : -ENOENT;
     if(!l->listening)return -ECONNREFUSED;
     if(l->npending >= l->backlog)return -EAGAIN;
     ksocket_t *srv = sk_alloc(AF_UNIX,c->type);

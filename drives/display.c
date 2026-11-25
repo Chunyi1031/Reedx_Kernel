@@ -199,6 +199,23 @@ void FbScrollUp(int y0,int y1,int dy,uint32_t bg){
     fb_flush_rect(0,y0,g_fb_w,ye);//一次性顺序写回显存
 }
 
+//把[y0,y1)整体下移dy行,顶部[y0,y0+dy)填bg色
+void FbScrollDown(int y0,int y1,int dy,uint32_t bg){
+    if(!g_fb_ok || g_fb != SYSTEM_FrameBuffer)fb_refresh();
+    if(!g_fb_ok || dy <= 0)return;
+    if(y0 < 0)y0 = 0;
+    if(y1 > g_fb_h)y1 = g_fb_h;
+    if(y0 + dy >= y1)return;
+    uint32_t *t = g_back ? g_back : g_fb;//有影子就在内存里搬
+    //从下往上逐行搬,避开重叠
+    for(int y = y1 - 1; y >= y0 + dy; y --)fb_fast_copy(t + (size_t)y * g_fb_w,t + (size_t)(y - dy) * g_fb_w,(size_t)g_fb_w * 4);
+    for(int y = y0; y < y0 + dy; y ++){
+        uint32_t *p = t + (size_t)y * g_fb_w;
+        for(int x = 0; x < g_fb_w; x ++)p[x] = bg;
+    }
+    fb_flush_rect(0,y0,g_fb_w,y1);
+}
+
 //读一个像素(优先从影子缓冲读)
 uint32_t FbReadPixel(int x,int y){
     if(!g_fb_ok || g_fb != SYSTEM_FrameBuffer)fb_refresh();
