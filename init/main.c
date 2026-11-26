@@ -36,7 +36,7 @@ UEFI_MEMORY_MAP *SYSTEM_MemoryMap = NULL;
 EFI_RUNTIME_SERVICES *UEFI_RuntimeServices = NULL;
 _Bool UEFI_UseRT = false;
 utsname_t system_utsname = {0};
-char SYSTEM_buildStamp[64] = {0};
+char SYSTEM_buildStamp[96] = {0};
 
 extern char __bss_start[], __bss_end[];
 
@@ -94,8 +94,8 @@ void fill_utsname(){
     strcpy(system_utsname.sysname,"Reedx");
     strcpy(system_utsname.nodename,"(none)");
     strcpy(system_utsname.release,KERNEL_VERSION);
-    sprintf(SYSTEM_buildStamp,"Reedx version %s built on %s %s by %s %s",KERNEL_VERSION,__DATE__,__TIME__,COMPILER_NAME,COMPILER_VERSION);
-    strcpy(system_utsname.version,"(unknown)");
+    sprintf(SYSTEM_buildStamp,"Reedx version %s built on %s by %s %s",KERNEL_VERSION,REEDX_BUILD_TIME,COMPILER_NAME,COMPILER_VERSION);
+    sprintf(system_utsname.version,"#%d %s",REEDX_BUILD_NUM,REEDX_BUILD_TIME);
     strcpy(system_utsname.machine,"x86_64");
     strcpy(system_utsname.domainname,"(none)");
     printk(PRINTK_INFO"%s",SYSTEM_buildStamp);

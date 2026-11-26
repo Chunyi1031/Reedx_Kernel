@@ -38,6 +38,13 @@ extern utsname_t system_utsname;
 
 #define KERNEL_VERSION "0.0.2-beta"
 
+#ifndef REEDX_BUILD_NUM
+#define REEDX_BUILD_NUM 0
+#endif
+#ifndef REEDX_BUILD_TIME
+#define REEDX_BUILD_TIME "unknown"
+#endif
+
 #if defined(__clang__)
     #define COMPILER_NAME "Clang"
     #define COMPILER_VERSION __clang_version__

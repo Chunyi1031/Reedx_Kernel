@@ -30,6 +30,8 @@
 #     srctree         — 源码树根目录
 #
 
+.DEFAULT_GOAL := all
+
 # ========== 版本信息 ==========
 VERSION = 0
 PATCHLEVEL = 1
@@ -66,6 +68,15 @@ KBUILD_LDFLAGS += -e KernelStart --gc-sections --build-id=none
 # ========== 包含配置与构建辅助 ==========
 # 生成的内核配置（由 make config 生成）
 -include $(srctree)/include/config/auto.conf
+
+# ========== 自动生成的编译信息 ==========
+BUILD_NUM  := 1
+BUILD_TIME := $(shell LC_ALL=C date -u '+%a %b %e %H:%M:%S UTC %Y')
+BUILD_DEFS := -DREEDX_BUILD_NUM=$(BUILD_NUM) \
+              -DREEDX_BUILD_TIME='"$(BUILD_TIME)"'
+
+.PHONY: FORCE
+FORCE:
 
 # Kbuild 辅助宏（quiet_cmd_*, $(call cmd,...)）
 include $(script-dir)/Kbuild.include
@@ -144,6 +155,10 @@ quiet_cmd_ar = AR
 # 例：init/main.c → build/init/main.o
 
 $(all-objs): | $(build-dir)
+
+# 编译信息每次都要刷新，入口文件跟着重编
+$(build-dir)/init/main.o: KBUILD_CFLAGS += $(BUILD_DEFS)
+$(build-dir)/init/main.o: FORCE
 
 $(build-dir)/%.o: $(srctree)/%.c
 	@mkdir -p $(dir $@)
