@@ -150,6 +150,7 @@ struct file_operations {
     int     (*iterate)(struct file *f, void *ctx,int (*emit)(void *ctx, const char *name, int namelen,uint64_t ino, int type, int64_t next_off));// 目录遍历
     int     (*fsync)  (struct file *f, int datasync);// 刷盘(fsync/fdatasync)
     short   (*poll)   (struct file *f);//就绪事件位(poll/epoll)
+    int64_t (*llseek) (struct file *f, int64_t off, int whence, uint64_t *pos);//自定义定位语义
 };
 
 //inode节点

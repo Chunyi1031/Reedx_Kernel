@@ -192,6 +192,7 @@ void pipeCloseEnd(struct pipe *p, int is_write){
     }
     int dead = (p->readers == 0 && p->writers == 0);
     spin_unlock_irqrestore(&p->lock, flags);
+    PollWakeAll();
     if(dead)Pmm_Free((void*)VIRT_TO_PHYS((uintptr_t)p), 2);//释放管道对象
 }
 

@@ -79,6 +79,7 @@ int  InitPrintk(void);
 int  printk(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 void printk_log(int level, const char *msg);//按指定级别写入一段已格式化的文本
 int     printk_kmsg_has_new(uint64_t seq);//seq之后是否还有未读日志
+uint64_t printk_kmsg_last_seq(void);//当前最大日志序号
 int64_t printk_kmsg_read_from(uint64_t *seq, char *buf, int64_t buflen);//读*seq之后的一条记录并前移*seq
 int64_t printk_klog_read_all(char *buf, int64_t buflen);//按旧到新导出全部日志
 int64_t printk_klog_size(void);//日志缓冲区容量

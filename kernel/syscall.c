@@ -245,6 +245,10 @@ static long sys_read(long fd, long buf, long count, long a4, long a5, long a6){
 		}
 		if(copy_to_user((char*)buf + total, kbuf, n))return -EFAULT;//复制到用户空间
 		total += (long)n;
+		if(current_task->files[fd].inode){
+			uint32_t rd = (uint32_t)current_task->files[fd].inode->i_rdev;
+			if(MAJOR(rd) == 1 && MINOR(rd) == 11)break;
+		}
 	}
 	return total;
 }
@@ -505,16 +509,19 @@ static long sys_pipe2(long fds, long flags, long a3, long a4, long a5, long a6){
 	int rc = pipeCreate(&p, (int)flags);
 	if(rc != 0)return rc;
 	//初始化文件描述符
+	int pflags = 0;
+	if(flags & O_CLOEXEC)pflags |= O_CLOEXEC;
+	if(flags & O_NONBLOCK)pflags |= O_NONBLOCK;
 	current_task->files[rfd].used = true;
 	current_task->files[rfd].inode = NULL;
 	current_task->files[rfd].pipe = p;
 	current_task->files[rfd].f = NULL;
-	current_task->files[rfd].flags = O_RDONLY;
+	current_task->files[rfd].flags = O_RDONLY | pflags;
 	current_task->files[wfd].used = true;
 	current_task->files[wfd].inode = NULL;
 	current_task->files[wfd].pipe = p;
 	current_task->files[wfd].f = NULL;
-	current_task->files[wfd].flags = O_WRONLY;
+	current_task->files[wfd].flags = O_WRONLY | pflags;
 	//输出到用户空间
 	int out[2] = {rfd, wfd};
 	if(copy_to_user((void*)fds, out, sizeof(out)))return -EFAULT;
@@ -3237,6 +3244,7 @@ static syscall_fn syscall_table[SYSCALL_TABLE_SIZE];
 //系统调用分发器
 long syscall_dispatch(long num, long a1, long a2, long a3, long a5, long a6){
 	if(num < 0 || num >= SYSCALL_TABLE_SIZE)return -ENOSYS;
+	// if(strcmp(current_task->name,"dmesg") == 0)early_printk("[DMESG_SYSCALL]%d\n",num);
     //获取处理函数
 	syscall_fn fn = syscall_table[num];
 	if(!fn)return -ENOSYS;

@@ -445,6 +445,8 @@ uint64_t FsWrite(fs_file_t *f, const void *buf, uint64_t len){
 
 int FsSeek(fs_file_t *f, int64_t off, int whence){
     if(!f || !f->used || !f->f)return -1;
+    const struct file_operations *op = f->f->f_op ? f->f->f_op : (f->inode ? f->inode->i_fop : NULL);
+    if(op && op->llseek)return (int)op->llseek(f->f, off, whence, &f->f->f_pos);
     int64_t base;
     if(whence == SEEK_SET)base = 0;
     else if(whence == SEEK_CUR)base = (int64_t)f->f->f_pos;

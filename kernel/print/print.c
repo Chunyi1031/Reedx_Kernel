@@ -209,7 +209,8 @@ static int kmsg_format_one(const PRINTK_LOG_INFO_t *info, char *buf, int64_t buf
 	int start = info->start;
 	if(len < 0)len = 0;
 	if(start < 0 || start + len > PRINTK_TEXT_BUFFER_SIZE)len = 0;
-	uint32_t pri  = (uint32_t)(((unsigned)fac << 3) | ((unsigned)lvl & 7u));
+	unsigned sfac = (fac >= 0 && fac <= 0x17) ? (unsigned)fac : (unsigned)PRINTK_FAC_USER;
+	uint32_t pri  = (sfac << 3) | ((unsigned)lvl & 7u);
 	//构造头部
 	char hdr[64];
 	char *p = hdr;
@@ -222,6 +223,7 @@ static int kmsg_format_one(const PRINTK_LOG_INFO_t *info, char *buf, int64_t buf
 		*p ++ = '<'; kmsg_putnum(&p, pri); *p ++ = '>';
 	}
 	int h = (int)(p - hdr);
+	if(buflen <= (int64_t)h + 1)return 0;
 	//缓冲不足时截断消息体
 	int64_t room = buflen - h - 1;
 	if(room < 0)room = 0;
@@ -258,6 +260,14 @@ int64_t printk_kmsg_read_from(uint64_t *seq, char *buf, int64_t buflen){
 //日志缓冲区容量
 int64_t printk_klog_size(void){
 	return PRINTK_TEXT_BUFFER_SIZE;
+}
+//当前最大日志序号
+uint64_t printk_kmsg_last_seq(void){
+	uint64_t iflags = printk_save_irq();
+	cli();
+	uint64_t s = g_klog_seq;
+	printk_restore_irq(iflags);
+	return s;
 }
 
 //当前环形缓冲中的日志条数

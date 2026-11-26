@@ -161,7 +161,8 @@ static int64_t kmsg_write(struct file *f, const char *buf, uint64_t len, uint64_
         if(*p == '>' && p != msg + 1){
             level = pri & 7;
             int fac = (pri >> 3) & 0xFF;
-            packed = ((fac == 0 ? (int)PRINTK_FAC_KERNEL : (int)PRINTK_FAC_OTHER) << 3) | level;
+            if(fac > 0x17)fac = PRINTK_FAC_USER;
+            packed = (fac << 3) | level;
             msg = p + 1;
         }
     }
@@ -173,10 +174,27 @@ static int64_t kmsg_write(struct file *f, const char *buf, uint64_t len, uint64_
     return (int64_t)len;
 }
 
+//kmsg定位
+static int64_t kmsg_llseek(struct file *f, int64_t off, int whence, uint64_t *pos){
+    (void)f;
+    if(!pos)return -EINVAL;
+    if(whence == SEEK_SET || whence == SEEK_DATA){
+        if(off != 0)return -EINVAL;
+        *pos = 0;
+        return 0;
+    }
+    if(whence == SEEK_END){
+        *pos = printk_kmsg_last_seq();
+        return (int64_t)*pos;
+    }
+    return -EINVAL;
+}
+
 static const struct file_operations g_kmsg_fops = {
     .read  = kmsg_read,
     .write = kmsg_write,
     .poll  = kmsg_poll,
+    .llseek = kmsg_llseek,
 };
 
 //随机字节源

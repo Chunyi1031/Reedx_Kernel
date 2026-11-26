@@ -279,6 +279,8 @@
 #define SEEK_SET    0
 #define SEEK_CUR    1
 #define SEEK_END    2
+#define SEEK_DATA   3
+#define SEEK_HOLE   4
 
 //mmap保护位
 #define PROT_NONE   0x0
