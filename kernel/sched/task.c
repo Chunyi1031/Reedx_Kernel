@@ -320,6 +320,11 @@ void TaskKill(task_struct* t){
         dput(t->fs_cwd.dentry);
         t->fs_cwd.dentry = NULL;
     }
+    //还回挂载命名空间
+    if(t->fs_mntns){
+        MntNsPut(t->fs_mntns);
+        t->fs_mntns = NULL;
+    }
     SignalFree(t);//释放信号动作表
     memset(t,0,TASK_STRUCT_PAGES * 4096);
     Pmm_Free((void*)VIRT_TO_PHYS((uintptr_t)t),TASK_STRUCT_PAGES);

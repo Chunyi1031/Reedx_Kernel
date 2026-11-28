@@ -189,7 +189,9 @@ static int ramfs_create_common(struct inode *dir, struct dentry *dentry, uint16_
 }
 
 static int ramfs_create(struct inode *dir, struct dentry *dentry, uint16_t mode){
-    return ramfs_create_common(dir, dentry, (uint16_t)(S_IFREG | (mode & 07777)));
+    uint16_t fmt = (uint16_t)(mode & S_IFMT);
+    if(fmt == 0)fmt = S_IFREG;//没指定类型时按普通文件建
+    return ramfs_create_common(dir, dentry, (uint16_t)(fmt | (mode & 07777)));
 }
 
 static int ramfs_mkdir(struct inode *dir, struct dentry *dentry, uint16_t mode){
@@ -248,6 +250,7 @@ static int ramfs_rename(struct inode *odir, struct dentry *odent, struct inode *
 static int ramfs_getattr(const struct path *path, struct stat *st){    if(!path || !path->dentry || !path->dentry->d_inode)return -ENOENT;
     struct inode *inode = path->dentry->d_inode;
     memset(st, 0, sizeof(*st));
+    st->st_dev   = (inode->i_sb && inode->i_sb->s_dev > 0) ? (uint64_t)(uint32_t)inode->i_sb->s_dev : 1;
     st->st_ino   = inode->i_ino;
     st->st_mode  = inode->i_mode;
     st->st_nlink = inode->i_nlink;

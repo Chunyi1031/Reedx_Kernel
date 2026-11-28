@@ -1,0 +1,52 @@
+#!/bin/bash
+
+# cp data/BOOTX64.EFI /home/lcy/桌面/共享文件夹/ESP/EFI/BOOT/BOOTx64.EFI
+# cp data/BOOTCFG.TXT /home/lcy/桌面/共享文件夹/ESP/EFI/BOOT/BOOTCFG.TXT
+# cp kernel.elf /home/lcy/桌面/共享文件夹/ESP/SYS/KERNEL.ELF
+
+# cp data/BOOTX64.EFI  /run/media/lcy/EFI/EFI/BOOT/BOOTx64.EFI
+# cp data/BOOTCFG.TXT  /run/media/lcy/EFI/EFI/BOOT/BOOTCFG.TXT
+# cp kernel.elf  /run/media/lcy/EFI/SYS/KERNEL.ELF
+
+# cp data/BOOTX64.EFI  /run/media/lcy/MYOS/EFI/BOOT/BOOTx64.EFI
+# cp data/BOOTCFG.TXT  /run/media/lcy/MYOS/EFI/BOOT/BOOTCFG.TXT
+# cp kernel.elf  /run/media/lcy/MYOS/SYS/KERNEL.ELF
+
+if [ "$(id -u)" -eq 0 ]; then
+    echo "正在复制内核"
+else
+    echo "当前用户不是 root（当前用户：$(whoami)）"
+    exit 1
+fi
+qemu-nbd --connect=/dev/nbd0  /run/media/lcy/OS/Users/Liu_Chunyi/Documents/"Virtual Machines/Debian_13.7_x86_64"/Debian_13.7_x86_64.vmdk
+sleep 0.1
+mount /dev/nbd0p1 mnt
+cp kernel.elf mnt/SYS/KERNEL.elf
+umount mnt
+sleep 0.1
+qemu-nbd --disconnect /dev/nbd0
+QEMU_CMD=(
+    qemu-system-x86_64
+    -m 1G
+    -bios ./OVMF.fd
+    -drive "id=my_disk,file=/run/media/lcy/OS/Users/Liu_Chunyi/Documents/Virtual Machines/Debian_13.7_x86_64/Debian_13.7_x86_64.vmdk,if=none,format=vmdk"
+    -device nvme,serial=1234,drive=my_disk
+    -serial stdio
+    -enable-kvm
+    -cpu host
+)
+case "${1:-}" in
+    -r)
+        echo "启动 QEMU（输出到终端）..."
+        "${QEMU_CMD[@]}"
+        ;;
+    -r-log)
+        echo "启动 QEMU（输出重定向到 qemu.log）..."
+        "${QEMU_CMD[@]}" > qemu.log 2>&1
+        echo "日志已写入 qemu.log"
+        ;;
+    *)
+        echo "用法: $0 -r | -r-log" >&2
+        exit 1
+        ;;
+esac

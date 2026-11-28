@@ -16,6 +16,7 @@
 #include <print.h>
 #include <pipe.h>
 #include <kstring.h>
+#include <rtc.h>
 #include <mm/pmm.h>
 #include <mm/vmm.h>
 
@@ -68,6 +69,10 @@ struct ksocket {
     //accept 队列
     ksocket_t  *pending[SK_LISTEN_MAX];
     int         npending;
+    uint64_t    pend_since;  //队列里最早一个连接的入队时刻
+    uint64_t    listen_since;//开始监听的时刻
+    int         accepted_count;//一共被accept过多少次
+    _Bool       in_accept_queue;//还在监听者的accept队列里没人取
     //全局名表链
     ksocket_t  *next_named;
     //对端凭据
@@ -133,6 +138,10 @@ static short sk_poll(anon_obj_t *o, short want){
     if(s->peer && (sk_free(s->peer) > 0))rv |= FSPOLL_OUT;
     if(s->type == SOCK_DGRAM && s->state == SS_CONNECTED)rv |= FSPOLL_OUT;
     if(!s->peer && (s->state == SS_CONNECTED) && (s->type != SOCK_DGRAM))rv |= FSPOLL_HUP;
+    if(s->type != SOCK_DGRAM && s->peer && s->peer->in_accept_queue){
+        rv |= FSPOLL_IN;
+        rv |= FSPOLL_HUP;
+    }
     return rv;
 }
 
@@ -297,11 +306,16 @@ static int64_t sk_read(anon_obj_t *o, char *buf, uint64_t len){
             return (int64_t)n;
         }
         if(s->type == SOCK_DGRAM)return -EAGAIN;
-        if(s->peer_eof)return 0;
+        if(s->peer_eof || !s->peer)return 0;
         if(s->nonblock)return -EAGAIN;
         {
-            int w = PollWait(s->peer_eof ? 0 : -1);            if(w == POLL_WAIT_INTR)return -EINTR;
-            if(w == POLL_WAIT_TIMEOUT)return -EAGAIN;
+            _Bool queued = s->peer && s->peer->in_accept_queue;
+            int w = PollWait(s->peer_eof ? 0 : (queued ? 2000 : -1));
+            if(w == POLL_WAIT_INTR)return -EINTR;
+            if(w == POLL_WAIT_TIMEOUT){
+                if(queued)return 0;
+                return -EAGAIN;
+            }
         }
     }
 }
@@ -334,7 +348,8 @@ static int64_t sk_write(anon_obj_t *o, const char *buf, uint64_t len){
         if(r)return r;
         return (int64_t)dn;
     }
-    if(s->shut_rd || s->peer_eof || !s->peer)return -EPIPE;
+    //对端已不读或连接已断时才写不出去
+    if(s->peer_eof || !s->peer)return -EPIPE;
     int64_t total = 0;
     while((uint64_t)total < len){
         uint32_t space = sk_free(s->peer);
@@ -366,14 +381,28 @@ static void sk_release(anon_obj_t *o){
         }
         pp = &(*pp)->next_named;
     }
+    for(int i = 0;i < s->npending;i ++){
+        ksocket_t *c = s->pending[i];
+        if(!c)continue;
+        s->pending[i] = NULL;
+        if(c->peer){
+            c->peer->peer_eof = true;
+            c->peer->peer = NULL;
+            if(c->peer->state == SS_CONNECTED)c->peer->state = SS_UNCONNECTED;
+            c->peer = NULL;
+        }
+        c->peer_eof = true;
+    }
+    s->npending = 0;
+    s->pend_since = 0;
     //通知对端EOF
     if(s->peer){
         s->peer->peer_eof = true;
         s->peer->peer = NULL;
         if(s->peer->state == SS_CONNECTED)s->peer->state = SS_UNCONNECTED;
         s->peer = NULL;
-        PollWakeAll();
     }
+    PollWakeAll();
 }
 
 //socket匿名对象操作表
@@ -475,6 +504,7 @@ int SockBind(int fd, const char *path){
     if(s->family == AF_NETLINK)return -EINVAL;
     if(!path || !path[0])return -EINVAL;
     if(strlen(path) >= SK_NAME_MAX)return -ENAMETOOLONG;
+    if(path[0] == '/')FsMknodSocket(path);
     if(sk_find_named(path))return -EADDRINUSE;
     int n = (int)strlen(path);
     memcpy(s->path,path,(uint64_t)n);
@@ -526,6 +556,7 @@ int SockListen(int fd, int backlog){
     s->backlog = backlog;
     s->listening = true;
     s->state = SS_LISTENING;
+    s->listen_since = rtc_get_epoch();
     return 0;
 }
 
@@ -550,7 +581,9 @@ int SockConnect(int fd, const char *path){
     ksocket_t *l = sk_find_named(path);
     if(!l)return (path[0] == '@') ? -ECONNREFUSED : -ENOENT;
     if(!l->listening)return -ECONNREFUSED;
-    if(l->npending >= l->backlog)return -EAGAIN;
+    if(l->npending >= l->backlog)return -ECONNREFUSED;
+    if(l->accepted_count == 0 && l->listen_since && rtc_get_epoch() - l->listen_since > 15)return -ECONNREFUSED;
+    if(l->npending > 0 && l->pend_since && rtc_get_epoch() - l->pend_since >= 2)return -ECONNREFUSED;
     ksocket_t *srv = sk_alloc(AF_UNIX,c->type);
     if(!srv)return -ENOMEM;
     srv->nonblock = l->nonblock;
@@ -561,6 +594,8 @@ int SockConnect(int fd, const char *path){
     srv->peer_pid = current_task ? current_task->pid : 0;
     c->peer_pid = current_task ? current_task->pid : 0;
     l->pending[l->npending ++] = srv;
+    srv->in_accept_queue = true;
+    if(l->npending == 1)l->pend_since = rtc_get_epoch();
     PollWakeAll();
     return 0;
 }
@@ -577,6 +612,9 @@ int SockAccept(int fd){
             ksocket_t *s = l->pending[0];
             for(int i = 1;i < l->npending;i ++)l->pending[i - 1] = l->pending[i];
             l->npending --;
+            if(l->npending == 0)l->pend_since = 0;
+            l->accepted_count ++;
+            s->in_accept_queue = false;
             return sk_install(s, 0);
         }
         if(l->nonblock)return -EAGAIN;
@@ -597,11 +635,10 @@ int SockShutdown(int fd, int how){
         s->rc = 0;
     }
     if((how == KSHUT_WR) || (how == KSHUT_RDWR)){
-        s->peer_eof = true;
         if(s->peer){
             s->peer->peer = NULL;
-            s->peer->peer_eof = true;
-            s->peer = NULL;
+            s->peer->peer_eof = true;//对端再写会得到 EPIPE,读到EOF
+            s->peer = NULL;//本端写不出去
         }
     }
     PollWakeAll();//唤醒等待者
@@ -853,7 +890,10 @@ int64_t SockSendMsg(int fd, const char *buf, uint64_t len, const char *ctl, uint
         if(r)return r;
         return (int64_t)n;
     }
-    if(s->shut_rd || s->peer_eof || !s->peer){ if(a)sk_anc_free(a); return -EPIPE; }
+    if(s->peer_eof || !s->peer){
+        if(a)sk_anc_free(a);
+        return -EPIPE;
+    }
     int64_t w = sk_write((anon_obj_t*)s, buf, len);
     if(w < 0){ if(a)sk_anc_free(a); return w; }
     if(!a && s->peer->passcred){

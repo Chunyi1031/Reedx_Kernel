@@ -626,8 +626,8 @@ static int procfd_target(const char *path, int *out){
     return 0;
 }
 
-static long sys_mount(long source, long target, long fstype, long flags, long data, long a6){
-    (void)source; (void)data; (void)a6;
+static long sys_mount_impl(long source, long target, long fstype, long flags, long data){
+    (void)source; (void)data;
     if(!current_task)return -EPERM;
     if(!target)return -EFAULT;
     char ktarget[256],ktype[64];
@@ -650,6 +650,11 @@ static long sys_mount(long source, long target, long fstype, long flags, long da
         return mr;
     }
     return FsMount(ktype, ktarget);
+}
+
+static long sys_mount(long source, long target, long fstype, long flags, long data, long a6){
+    (void)a6;
+    return sys_mount_impl(source, target, fstype, flags, data);
 }
 
 /*
@@ -2511,13 +2516,13 @@ static long sys_kill(long pid, long sig, long c, long a4, long a5, long a6){
  * int tgkill(pid_t tgid, pid_t tid, int sig) / int tkill(pid_t tid, int sig)
  */
 static long sys_tgkill(long tgid, long tid, long sig, long a4, long a5, long a6){
-	(void)a4; (void)a5; (void)a6;
-	if(tgid <= 0 || tid <= 0)return -EINVAL;
-	if(tgid != tid)return -EINVAL;//无线程组: tgid必须等于tid
-	if(sig < 0 || sig > 64)return -EINVAL;
-	task_struct *t = TaskFind((pid_t)tid);
-	if(!t)return -ESRCH;
-	if(sig == 0)return 0;
+   (void)a4; (void)a5; (void)a6;
+   if(tgid <= 0 || tid <= 0)return -EINVAL;
+   if(tgid != tid)return -EINVAL;
+   if(sig < 0 || sig > 64)return -EINVAL;
+   task_struct *t = TaskFind((pid_t)tid);
+   if(!t)return -ESRCH;
+   if(sig == 0)return 0;
 	SignalSend(t, (int)sig, SI_TKILL, current_task ? current_task->pid : 0, 0);
 	return 0;
 }
@@ -3174,6 +3179,12 @@ static long sys_unshare(long flags, long a2, long a3, long a4, long a5, long a6)
 	if(!current_task)return -EPERM;
 	const long known = 0x7E000000L | 0x20000L | 0x02000000L | 0x04000000L | 0x00020000L;
 	if(flags & ~known)return -EINVAL;
+	if(flags & 0x00020000L){
+		struct mnt_namespace *ns = MntNsClone(MntNsCurrent());
+		if(!ns)return -ENOMEM;
+		MntNsPut(current_task->fs_mntns);
+		current_task->fs_mntns = ns;
+	}
 	return 0;
 }
 
@@ -3244,7 +3255,6 @@ static syscall_fn syscall_table[SYSCALL_TABLE_SIZE];
 //系统调用分发器
 long syscall_dispatch(long num, long a1, long a2, long a3, long a5, long a6){
 	if(num < 0 || num >= SYSCALL_TABLE_SIZE)return -ENOSYS;
-	// if(strcmp(current_task->name,"dmesg") == 0)early_printk("[DMESG_SYSCALL]%d\n",num);
     //获取处理函数
 	syscall_fn fn = syscall_table[num];
 	if(!fn)return -ENOSYS;
@@ -3663,6 +3673,11 @@ static long sys_bind(long fd, long uaddr, long addrlen, long a4, long a5, long a
    char path[108];
    long r = sk_copy_path(uaddr, addrlen, path, (int)sizeof(path));
 	if(r)return r;
+	//符号链接要还原成真实路径
+	if(path[0] == '/'){
+		char real[256];
+		if(FsRealPath(path, real, (int)sizeof(real)) == 0 && real[0] == '/' && strlen(real) < sizeof(path))strcpy(path, real);
+	}
 	return SockBind((int)fd, path);
 }
 
@@ -3688,6 +3703,11 @@ static long sys_connect(long fd, long uaddr, long addrlen, long a4, long a5, lon
    char path[108];
    long r = sk_copy_path(uaddr, addrlen, path, (int)sizeof(path));
 	if(r)return r;
+	//符号链接要还原成真实路径
+	if(path[0] == '/'){
+		char real[256];
+		if(FsRealPath(path, real, (int)sizeof(real)) == 0 && real[0] == '/' && strlen(real) < sizeof(path))strcpy(path, real);
+	}
 	return SockConnect((int)fd, path);
 }
 
@@ -3696,18 +3716,28 @@ static long sys_connect(long fd, long uaddr, long addrlen, long a4, long a5, lon
  * 接受连接
  */
 static long sys_accept(long fd, long uaddr, long uaddrlen, long flags, long a5, long a6){
-	(void)flags; (void)a5; (void)a6;
-	int nfd = SockAccept((int)fd);
-	if(nfd < 0)return nfd;
-	if(uaddr && uaddrlen){
-		ksockaddr_un_t ka;
-		int len = 0;
-		memset(&ka, 0, sizeof(ka));
-		ka.sun_family = AF_UNIX;
-		SockGetName(nfd, &ka, &len, false);
-		if(copy_to_user((void*)uaddr, &ka, sizeof(ka)))return -EFAULT;
-	}
-	return nfd;
+   (void)a5; (void)a6;
+   int nfd = SockAccept((int)fd);
+   if(nfd < 0)return nfd;
+   if(current_task && nfd >= 0 && nfd < MAX_FD){
+       if(flags & 0x800)current_task->files[nfd].flags |= O_NONBLOCK;
+       if(flags & 0x80000)current_task->files[nfd].flags |= O_CLOEXEC;
+   }
+   if(uaddr && uaddrlen){
+           int ulen = 0;
+           if(copy_from_user(&ulen, (void*)uaddrlen, sizeof(ulen)))return -EFAULT;
+           ksockaddr_un_t ka;
+           int len = 0;
+           memset(&ka, 0, sizeof(ka));
+           ka.sun_family = AF_UNIX;
+           SockGetName(nfd, &ka, &len, false);
+           if(len <= 0)len = (int)sizeof(uint16_t);
+           if(len > (int)sizeof(ka))len = (int)sizeof(ka);
+           if(ulen > len)ulen = len;
+           if(ulen > 0 && copy_to_user((void*)uaddr, &ka, (unsigned long)ulen))return -EFAULT;
+           if(copy_to_user((void*)uaddrlen, &len, sizeof(int)))return -EFAULT;
+   }
+   return nfd;
 }
 
 /*

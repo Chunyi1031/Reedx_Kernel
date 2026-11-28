@@ -292,6 +292,7 @@ static int cg2_getattr(const struct path *path, struct stat *st){
     if(!path || !path->dentry || !path->dentry->d_inode)return -ENOENT;
     struct inode *inode = path->dentry->d_inode;
     memset(st, 0, sizeof(*st));
+    st->st_dev     = (inode->i_sb && inode->i_sb->s_dev > 0) ? (uint64_t)(uint32_t)inode->i_sb->s_dev : 1;
     st->st_ino     = inode->i_ino;
     st->st_mode    = inode->i_mode;
     st->st_nlink   = inode->i_nlink;

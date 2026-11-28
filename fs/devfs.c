@@ -26,6 +26,7 @@ typedef struct devfs_node {
     uint32_t dev;                  //主/次设备号
     uint32_t uid;                  //属主
     uint32_t gid;                  //属组
+    char     link[128];            //符号链接目标
     _Bool    used;                 //这个槽位有没有用
 } devfs_node_t;
 
@@ -105,7 +106,7 @@ static struct inode *devfs_iget(struct super_block *sb, int idx){
     inode->i_uid   = n->uid;
     inode->i_gid   = n->gid;
     inode->i_nlink = 1;
-    inode->i_size  = 0;
+    inode->i_size  = (n->mode & S_IFMT) == S_IFLNK ? (uint64_t)strlen(n->link) : 0;
     inode->i_rdev  = n->dev;
     inode->i_op    = &g_devfs_node_iops;//只用来改属性
     inode->i_fop   = NULL;//打开时按主/次设备号去 cdev 表找驱动
@@ -178,14 +179,50 @@ static int devfs_mkdir(struct inode *dir, struct dentry *dentry, uint16_t mode){
     return devfs_mknod(dir, dentry, (uint16_t)(S_IFDIR | (mode & 07777)), 0);
 }
 
+//建一个符号链接
+static int devfs_symlink(struct inode *dir, struct dentry *dentry, const char *target){
+    if(!dir || !dentry || !target)return -EINVAL;
+    int len = (int)strlen(target);
+    if(len <= 0 || len >= (int)sizeof(((devfs_node_t*)0)->link))return -ENAMETOOLONG;
+    int nlen = (int)dentry->d_name_len;
+    if(nlen <= 0 || nlen > NAMELEN_MAX)return -ENAMETOOLONG;
+    if(g_devfs_count >= DEVFS_MAX_NODES)return -ENOSPC;
+    if(devfs_find(dentry->d_name, dentry->d_name_len) >= 0)return -EEXIST;
+    int idx = g_devfs_count;
+    devfs_node_t *n = &g_devfs_nodes[idx];
+    memset(n, 0, sizeof(*n));
+    memcpy(n->name, dentry->d_name, (size_t)nlen);
+    memcpy(n->link, target, (size_t)len);
+    n->mode = S_IFLNK | 0777;
+    n->used = true;
+    g_devfs_count ++;
+    struct inode *inode = devfs_iget(dir->i_sb, idx);
+    if(!inode)return -EIO;
+    d_add(dentry, inode);
+    Iput(inode);
+    return 0;
+}
+
+//读符号链接的目标
+static int devfs_get_link(struct dentry *dentry, struct inode *inode, const char **target){
+    (void)dentry;
+    if(!inode || !target)return -EINVAL;
+    int idx = (int)(inode->i_ino - 2);
+    if(idx < 0 || idx >= g_devfs_count)return -ENOENT;
+    *target = g_devfs_nodes[idx].link;
+    return 0;
+}
+
 static const struct inode_operations g_devfs_dir_iops = {
     .lookup = devfs_lookup,
     .mknod  = devfs_mknod,
     .mkdir  = devfs_mkdir,
+    .symlink = devfs_symlink,
     .setattr = devfs_setattr,
 };
 
 static const struct inode_operations g_devfs_node_iops = {
+    .get_link = devfs_get_link,
     .setattr = devfs_setattr,
 };
 

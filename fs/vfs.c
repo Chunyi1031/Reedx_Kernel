@@ -79,6 +79,23 @@ int FsGetcwd(char *buf, int size){
     return d_path(c, buf, size);
 }
 
+//把路径里的符号链接全部解析掉
+int FsRealPath(const char *path, char *out, int size){
+    if(!path || !out || size <= 0)return -EINVAL;
+    const struct path *root = lookup_root(path);
+    if(!root)return -ENOENT;
+    uint64_t lk;
+    spin_lock_irqsave(&g_fs_lock, lk);
+    struct path p;
+    int r = path_lookup(path, root, 0, &p);
+    if(r == 0){
+        r = d_path(&p, out, size);
+        dput(p.dentry);
+    }
+    spin_unlock_irqrestore(&g_fs_lock, lk);
+    return r < 0 ? r : 0;
+}
+
 //在目录dentry下查一个名字，返回带引用的dentry
 static struct dentry *dir_lookup(struct dentry *dir, const char *name){
     if(!dir || !dir->d_inode || !name || !*name)return NULL;
@@ -830,6 +847,36 @@ int FsReadlink(const char *path, char *buf, int size){
     return r;
 }
 
+//在路径上创建一个socket节点
+int FsMknodSocket(const char *path){
+    if(!path || !path[0])return -EINVAL;
+    const struct path *root = lookup_root(path);
+    if(!root)return -ENOENT;
+    uint64_t lk;
+    spin_lock_irqsave(&g_fs_lock, lk);
+    struct path pdir;
+    char name[NAMELEN_MAX + 1];
+    int r = path_lookup_parent(path, root, &pdir, name, sizeof(name));
+    struct dentry *d = NULL;
+    if(r == 0 && !name[0])r = -EINVAL;
+    if(r == 0){
+        struct dentry *old = dir_lookup(pdir.dentry, name);
+        if(old){
+            struct inode *din = pdir.dentry->d_inode;
+            if(old->d_inode && (old->d_inode->i_mode & S_IFMT) != S_IFSOCK &&
+               din && din->i_op && din->i_op->unlink)
+                din->i_op->unlink(din, old);
+            dput(old);
+        }
+        r = dir_create(pdir.dentry, name, 0, (uint16_t)(S_IFSOCK | 0777), &d);
+        if(r == -EEXIST)r = 0;//已经存在就当成功
+        dput(pdir.dentry);
+    }
+    if(d)dput(d);
+    spin_unlock_irqrestore(&g_fs_lock, lk);
+    return r;
+}
+
 //把type类型的文件系统挂到target目录上
 int FsMount(const char *type, const char *target){
     if(!type || !target)return -EINVAL;
@@ -837,14 +884,25 @@ int FsMount(const char *type, const char *target){
     if(!root)return -ENOENT;
     uint64_t lk;
     spin_lock_irqsave(&g_fs_lock, lk);
-    //解析目标路径拿到挂载点dentry
-    struct path p;
-    int r = path_lookup(target, root, LOOKUP_DIRECTORY, &p);
-    //在挂载点上建立一个新文件系统并挂上去
-    if(r == 0){
-        r = VfsMountNew(p.mnt, p.dentry, type);
-        dput(p.dentry);
+    //拆成"父目录 + 末段名"
+    struct path pdir;
+    char name[NAMELEN_MAX + 1];
+    int r = path_lookup_parent(target, root, &pdir, name, sizeof(name));
+    struct dentry *d = NULL;
+    if(r == 0 && !name[0]){
+        dput(pdir.dentry);
+        spin_unlock_irqrestore(&g_fs_lock, lk);
+        VfsMountSeqBump();
+        return 0;
     }
+    if(r == 0){
+        d = dir_lookup(pdir.dentry, name);
+        dput(pdir.dentry);
+        if(!d || !d->d_inode)r = -ENOENT;
+    }
+    //在挂载点上建立一个新文件系统并挂上去
+    if(r == 0)r = VfsMountNew(pdir.mnt, d, type);
+    if(d)dput(d);
     if(r)printk(PRINTK_WARNING"vfs: mount '%s' on '%s' failed %d", type, target, r);
     spin_unlock_irqrestore(&g_fs_lock, lk);
     return r;
@@ -892,7 +950,7 @@ int FsUmount(const char *target){
         return -ENOENT;
     }
     //卸载
-    struct vfsmount *m = d->d_mounted;
+    struct vfsmount *m = MntLookupOn(d);
     if(!m)r = -EINVAL;
     else r = VfsDetachMount(m);
     dput(d);
@@ -925,7 +983,7 @@ int FsSync(void){
 //inode转stat
 static void inode_to_stat(struct inode *i, struct stat *st){
     memset(st, 0, sizeof(*st));
-    st->st_dev      = 1;
+    st->st_dev      = (i->i_sb && i->i_sb->s_dev > 0) ? (uint64_t)(uint32_t)i->i_sb->s_dev : 1;
     st->st_ino      = i->i_ino;
     st->st_nlink    = i->i_nlink ? i->i_nlink : 1;
     st->st_mode     = (i->i_sb && i->i_sb->s_mode_policy) ? i->i_sb->s_mode_policy(i) : i->i_mode;
@@ -1014,7 +1072,13 @@ int FsStatAt(struct dentry *dir, const char *name, struct stat *st){
     if(name[0] == '.' && name[1] == 0){
         if(dir->d_inode){ inode_to_stat(dir->d_inode, st); r = 0; }
     }else if(name[0] == '.' && name[1] == '.' && name[2] == 0){
-        struct dentry *up = dir->d_parent ? dir->d_parent : dir;
+        struct dentry *cur = dir;
+        while(!cur->d_parent){
+            struct vfsmount *m = VfsMountByRoot(cur);
+            if(!m || !m->mnt_mountpoint)break;
+            cur = m->mnt_mountpoint;
+        }
+        struct dentry *up = cur->d_parent ? cur->d_parent : cur;
         if(up->d_inode){ inode_to_stat(up->d_inode, st); r = 0; }
     }else{
         struct dentry *d = dir_lookup(dir, name);

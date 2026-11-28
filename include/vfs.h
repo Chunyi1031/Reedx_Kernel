@@ -209,17 +209,32 @@ struct file {
     void                *f_pipe;// 管道对象
 };
 
+//挂载命名空间
+struct mnt_namespace {
+    struct list_node   ns_list;        // 本命名空间的挂载链
+    uint32_t           ns_count;       // 挂载数量
+    uint32_t           ns_ref;         // 引用计数
+};
+
 //挂载点
 struct vfsmount {
-    struct list_node   mnt_list;       // 全局挂载链(所有挂载点)
+    struct list_node   mnt_list;       // 本命名空间的挂载链
     struct list_node   mnt_child;      // 作为子挂载挂在父的 mnt_children 上
     struct list_node   mnt_children;   // 本挂载点下面又挂了哪些东西
     struct vfsmount   *mnt_parent;     // 父挂载; NULL 表示这是一棵独立的挂载树
     struct dentry     *mnt_mountpoint; //挂在父文件系统的哪个目录上(如 /mnt)
     struct dentry     *mnt_root;       //本文件系统的根 dentry
     struct super_block *mnt_sb;        // 对应的超级块
+    struct mnt_namespace *mnt_ns;      // 所属挂载命名空间
     uint32_t           mnt_flags;      // MS_* 每挂载点独立的标志(只读等)
+    uint32_t           mnt_id;         // 挂载编号
 };
+
+struct mnt_namespace *MntNsCurrent(void);//当前任务的挂载命名空间
+struct mnt_namespace *MntNsAlloc(void);//分配一个空的挂载命名空间
+struct mnt_namespace *MntNsClone(struct mnt_namespace *old);//复制一份挂载命名空间
+void MntNsGet(struct mnt_namespace *ns);//引用计数加一
+void MntNsPut(struct mnt_namespace *ns);//引用计数减一, 归零则释放
 
 
 void FsVfsInit(void);//初始化VFS
@@ -269,8 +284,11 @@ uint64_t         VfsMountSeq(void);
 void             VfsMountSeqBump(void);
 int              ProcInodeIsMountinfo(struct inode *inode);
 int              VfsMountNew(struct vfsmount *parent, struct dentry *mountpoint, const char *type);//在目录上新建并挂载ramfs/tmpfs
+int              FsMknodSocket(const char *path);//在路径上创建一个socket节点
 struct dentry   *VfsDotDot(struct vfsmount **mnt_io, struct dentry *dentry);
 uint32_t         VfsMountCount(void);
+struct vfsmount *VfsMountByRoot(struct dentry *root);//按文件系统根dentry反查所属挂载
+struct vfsmount *MntLookupOn(struct dentry *mountpoint);//在当前命名空间里找挂在该目录上的挂载
 void             VfsDumpMounts(void);
 
 //路径解析
@@ -278,5 +296,6 @@ int path_lookup(const char *path, const struct path *root, unsigned flags, struc
 int path_lookup_parent(const char *path, const struct path *root, struct path *out,char *name, int namesz);//只解析到父目录
 const struct path *VfsRoot(void);//获取当前VFS根
 int d_path(const struct path *p, char *buf, int size);//把 dentry 还原成绝对路径
+int FsRealPath(const char *path, char *out, int size);//解析掉路径里的符号链接
 
 #endif

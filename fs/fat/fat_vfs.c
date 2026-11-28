@@ -170,6 +170,7 @@ static int fat_vfs_getattr(const struct path *path, struct stat *st){
     fat_vfs_inode_t *fi = FI(i);
     if(!fi || !fi->node)return -ENOENT;
     memset(st, 0, sizeof(*st));
+    st->st_dev   = (i->i_sb && i->i_sb->s_dev > 0) ? (uint64_t)(uint32_t)i->i_sb->s_dev : 1;
     st->st_ino   = i->i_ino;
     st->st_mode  = i->i_mode;
     st->st_nlink = i->i_nlink;
