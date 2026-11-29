@@ -96,8 +96,8 @@ static inline void l_del(struct list_node *n){
     n->prev = n->next = NULL;
 }
 
-//目录的children链用的是 dentry->d_alias 节点
-#define alias_dentry(node) ((struct dentry*)((uintptr_t)(node) - __builtin_offsetof(struct dentry, d_alias)))
+//目录的children链用的是 dentry->d_fsnode 节点
+#define alias_dentry(node) ((struct dentry*)((uintptr_t)(node) - __builtin_offsetof(struct dentry, d_fsnode)))
 
 typedef int (*dir_emit_t)(void *ctx, const char *name, int namelen,
                           uint64_t ino, int type, int64_t next_off);
@@ -187,13 +187,14 @@ static struct inode *cg2_iget_file(struct super_block *sb, uint64_t ino, uint32_
 //==================== 目录操作 ====================
 static void cg2_link_child(struct inode *dir, struct dentry *dentry){
     cg2_inode_info_t *ci = CG2_INFO(dir);
-    if(!ci)return;
-    l_add_tail(&dentry->d_alias, &ci->children);
+    if(!ci || !dentry)return;
+    if(dentry->d_fsnode.next)l_del(&dentry->d_fsnode);//已经在链上就先摘下来,避免重复挂
+    l_add_tail(&dentry->d_fsnode, &ci->children);
 }
 
 static void cg2_unlink_child(struct inode *dir, struct dentry *dentry){
     (void)dir;
-    if(dentry->d_alias.next)l_del(&dentry->d_alias);
+    if(dentry && dentry->d_fsnode.next)l_del(&dentry->d_fsnode);
 }
 
 static int cg2_find_file(const char *name, uint32_t len){
@@ -227,7 +228,8 @@ static struct dentry *cg2_lookup(struct inode *dir, struct dentry *dentry, unsig
         }
         //再查子目录
         struct list_node *n;
-        for(n = ci->children.next;n != &ci->children;n = n->next){
+        int guard = 0;
+        for(n = ci->children.next;n != &ci->children && guard ++ < 65536;n = n->next){
             struct dentry *d = alias_dentry(n);
             if(!d->d_inode)continue;
             if(d->d_name_len == dentry->d_name_len &&
@@ -260,7 +262,8 @@ static int cg2_dir_empty(struct inode *dir){
     cg2_inode_info_t *ci = CG2_INFO(dir);
     if(!ci)return 0;
     struct list_node *n;
-    for(n = ci->children.next;n != &ci->children;n = n->next){
+    int guard = 0;
+    for(n = ci->children.next;n != &ci->children && guard ++ < 65536;n = n->next){
         if(alias_dentry(n)->d_inode)return 0;
     }
     return 1;
@@ -292,7 +295,6 @@ static int cg2_getattr(const struct path *path, struct stat *st){
     if(!path || !path->dentry || !path->dentry->d_inode)return -ENOENT;
     struct inode *inode = path->dentry->d_inode;
     memset(st, 0, sizeof(*st));
-    st->st_dev     = (inode->i_sb && inode->i_sb->s_dev > 0) ? (uint64_t)(uint32_t)inode->i_sb->s_dev : 1;
     st->st_ino     = inode->i_ino;
     st->st_mode    = inode->i_mode;
     st->st_nlink   = inode->i_nlink;
@@ -346,7 +348,8 @@ static int cg2_iterate(struct file *f, void *ctx, dir_emit_t emit){
     }
     //再报子目录
     struct list_node *n;
-    for(n = ci->children.next;n != &ci->children;n = n->next){
+    int guard = 0;
+    for(n = ci->children.next;n != &ci->children && guard ++ < 65536;n = n->next){
         struct dentry *d = alias_dentry(n);
         if(!d->d_inode)continue;
         emit(ctx, d->d_name, (int)d->d_name_len, d->d_inode->i_ino, (int)S_IFDIR, off ++);

@@ -454,6 +454,7 @@ typedef struct proc_mountinfo_ctx {
     char *buf;
     int   cap;
     int   len;
+    int   id;
 } proc_mountinfo_ctx_t;
 
 static void proc_mountinfo_one(struct vfsmount *m, void *ctx){
@@ -470,9 +471,8 @@ static void proc_mountinfo_one(struct vfsmount *m, void *ctx){
     }
     if(d_path(&p, path, (int)sizeof(path)) < 0)return;
     const char *type = (m->mnt_sb && m->mnt_sb->s_type_name[0]) ? m->mnt_sb->s_type_name : "unknown";
-    //根挂载的父编号是它自己
-    uint32_t pid = m->mnt_parent ? m->mnt_parent->mnt_id : m->mnt_id;
-    int n = sprintf(c->buf + c->len, "%u %u 0:%u / %s rw - %s %s rw\n",m->mnt_id, pid, m->mnt_id, path, type, type);
+    c->id ++;
+    int n = sprintf(c->buf + c->len, "%d %d 0:41 / %s rw - %s %s rw\n",c->id, 0, path, type, type);
     if(n > 0)c->len += n;
 }
 
@@ -481,6 +481,7 @@ static int proc_gen_mountinfo(char *out, int cap){
     c.buf = out;
     c.cap = cap;
     c.len = 0;
+    c.id  = 0;
     VfsMountWalk(proc_mountinfo_one, &c);
     return c.len;
 }

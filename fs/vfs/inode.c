@@ -35,6 +35,7 @@ static inline void l_add_tail(struct list_node *n, struct list_node *head){
 }
 
 static inline void l_del(struct list_node *n){
+    if(!n || !n->prev || !n->next)return;//不在链上
     n->prev->next = n->next;
     n->next->prev = n->prev;
     n->prev = n->next = NULL;
@@ -95,55 +96,37 @@ static void ino_free(struct super_block *sb, struct inode *i){
 
 //把 LRU 上的 inode 回收掉, 直到不超过上限
 static void icache_shrink(void){
-    for(;;){
-        struct inode *victim = NULL;
-        uint64_t flags;
+    struct inode *victim;
+    uint64_t flags;
+    do{
+        victim = NULL;
         spin_lock_irqsave(&g_icache_lock, flags);
         if(g_nr_inodes <= g_icache_limit){
             spin_unlock_irqrestore(&g_icache_lock, flags);
             return;
         }
-        if(g_ino_lru.next != &g_ino_lru){
-            struct inode *cand = lru_entry(g_ino_lru.next);
-            if(cand->i_state & (I_DIRTY | I_WILL_FREE)){
-                //脏 inode 不能丢(会丢元数据), 移到 LRU 尾部下次再说
-                l_del(&cand->i_lru);
-                l_add_tail(&cand->i_lru, &g_ino_lru);
-                spin_unlock_irqrestore(&g_icache_lock, flags);
-                continue;
-            }
-            if(cand->i_nlink != 0){
-                l_del(&cand->i_lru);
-                l_add_tail(&cand->i_lru, &g_ino_lru);
-                spin_unlock_irqrestore(&g_icache_lock, flags);
-                continue;
-            }
-            //还有人用或正在销毁的不能回收
-            if(cand->i_count != 0 || (cand->i_state & I_FREEING)){
-                l_del(&cand->i_lru);
-                l_add_tail(&cand->i_lru, &g_ino_lru);
-                spin_unlock_irqrestore(&g_icache_lock, flags);
-                continue;
-            }
+        struct list_node *n;
+        for(n = g_ino_lru.next;n != &g_ino_lru;n = n->next){
+            struct inode *cand = lru_entry(n);
+            if(cand->i_count != 0 || (cand->i_state & (I_DIRTY | I_WILL_FREE | I_FREEING)))continue;
+            if(cand->i_nlink != 0)continue;
             if(cand->i_sb && cand->i_sb->s_op && cand->i_sb->s_op->can_evict_inode &&
-               !cand->i_sb->s_op->can_evict_inode(cand)){
-                l_del(&cand->i_lru);
-                l_add_tail(&cand->i_lru, &g_ino_lru);
-                spin_unlock_irqrestore(&g_icache_lock, flags);
-                continue;
-            }
+               !cand->i_sb->s_op->can_evict_inode(cand))continue;
             victim = cand;
-            if(victim->i_lru.prev && victim->i_lru.next)l_del(&victim->i_lru);
-            if(victim->i_hash.prev && victim->i_hash.next)l_del(&victim->i_hash);
+            break;
+        }
+        if(victim){
+            l_del(&victim->i_lru);
+            l_del(&victim->i_hash);
             g_nr_inodes --;
             victim->i_state |= I_FREEING;
         }
         spin_unlock_irqrestore(&g_icache_lock, flags);
-        if(!victim)return;
-        //彻底没人用了才可能到达这里(i_nlink 一定为 0 才会在 iput 时进 LRU 并被回收)
-        ino_free(victim->i_sb, victim);
-        g_st_evict ++;
-    }
+        if(victim){
+            ino_free(victim->i_sb, victim);
+            g_st_evict ++;
+        }
+    }while(victim);
 }
 
 struct inode *IgetLocked(struct super_block *sb, uint64_t ino){
@@ -201,27 +184,24 @@ void Iput(struct inode *inode){
     spin_lock_irqsave(&g_icache_lock, flags);
     inode->i_count --;
     int last = (inode->i_count == 0);
-    if(last && (inode->i_state & I_FREEING)){
+    if(last && inode->i_state & I_FREEING){
         spin_unlock_irqrestore(&g_icache_lock, flags);
         return;
     }
     if(last && inode->i_nlink == 0){
-        inode->i_state |= I_FREEING;
-        spin_unlock_irqrestore(&g_icache_lock, flags);
         struct super_block *sb = inode->i_sb;
+        //不能销毁的留在LRU等下一次
         if(sb && sb->s_op && sb->s_op->can_evict_inode && !sb->s_op->can_evict_inode(inode)){
-            spin_lock_irqsave(&g_icache_lock, flags);
-            inode->i_state &= ~I_FREEING;
             if(!inode->i_lru.next)l_add_tail(&inode->i_lru, &g_ino_lru);
             spin_unlock_irqrestore(&g_icache_lock, flags);
             return;
         }
-        if(sb && sb->s_op && sb->s_op->evict_inode)sb->s_op->evict_inode(inode);
-        spin_lock_irqsave(&g_icache_lock, flags);
-        if(inode->i_lru.prev && inode->i_lru.next)l_del(&inode->i_lru);
-        if(inode->i_hash.prev && inode->i_hash.next)l_del(&inode->i_hash);
+        inode->i_state |= I_FREEING;
+        if(inode->i_lru.next)l_del(&inode->i_lru);
+        if(inode->i_hash.next)l_del(&inode->i_hash);
         if(g_nr_inodes)g_nr_inodes --;
         spin_unlock_irqrestore(&g_icache_lock, flags);
+        if(sb && sb->s_op && sb->s_op->evict_inode)sb->s_op->evict_inode(inode);
         ino_free(sb, inode);
         g_st_evict ++;
         return;

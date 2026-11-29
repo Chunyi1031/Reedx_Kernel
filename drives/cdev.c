@@ -253,7 +253,7 @@ void DevicesInit(void){
     RegisterChrdev(1, 3, 1, "null",  &g_null_fops);
     RegisterChrdev(1, 5, 1, "zero",  &g_zero_fops);
     RegisterChrdev(5, 0, 2, "tty",   &g_console_fops);//(5,0) tty 与 (5,1) console
-    RegisterChrdev(4, 0, 2, "tty",  &g_console_fops);//(4,0) tty0 与 (4,1) tty1
+    RegisterChrdev(4, 0, 64, "tty",  &g_console_fops);//(4,0)-(4,63) 全部指向同一个控制台
     RegisterChrdev(4, 64, 1, "ttyS0", &g_serial_fops);
     RegisterChrdev(1, 11, 1, "kmsg", &g_kmsg_fops);
     RegisterChrdev(1, 8, 1, "random", &g_rand_fops);

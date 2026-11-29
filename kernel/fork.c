@@ -101,9 +101,6 @@ pid_t do_fork_ex(uintptr_t child_stack, uint64_t tls){
 	//继承当前工作目录
 	child->fs_cwd = parent->fs_cwd;
 	if(child->fs_cwd.dentry)dget(child->fs_cwd.dentry);
-	//继承挂载命名空间
-	child->fs_mntns = MntNsCurrent();
-	MntNsGet(child->fs_mntns);
 	//继承父进程文件描述符表
 	for (int i = 0; i < MAX_FD; i++) {
 		child->files[i] = parent->files[i];

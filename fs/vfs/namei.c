@@ -56,8 +56,8 @@ static int walk(const char *path, const struct path *root, const struct path *ro
         const char *q = p;
         while(*q == '/')q ++;
         if(to_parent && *q == 0){
-            struct vfsmount *sm;
-            while((sm = MntLookupOn(cur)) != NULL){
+            while(cur->d_mounted){
+                struct vfsmount *sm = cur->d_mounted;
                 dput(cur);
                 mnt = sm;
                 cur = dget(sm->mnt_root);
@@ -80,11 +80,11 @@ static int walk(const char *path, const struct path *root, const struct path *ro
         }
 
         //跨过挂载点
-        struct vfsmount *top;
-        while((top = MntLookupOn(cur)) != NULL){
+        while(cur->d_mounted){
+            struct vfsmount *sm = cur->d_mounted;
             dput(cur);
-            cur = dget(top->mnt_root);
-            mnt = top;
+            cur = dget(sm->mnt_root);
+            mnt = sm;
             if(!cur)return -ENOENT;
         }
         if(!cur->d_inode){ dput(cur); return -ENOENT; }
@@ -190,8 +190,8 @@ int path_lookup(const char *path, const struct path *root, unsigned flags, struc
         return -ENOENT;
     }
     //末段正好是个挂载点,穿到被挂载文件系统的根
-    struct vfsmount *sm;
-    while((sm = MntLookupOn(out->dentry)) != NULL){
+    while(out->dentry->d_mounted){
+        struct vfsmount *sm = out->dentry->d_mounted;
         dput(out->dentry);
         out->mnt = sm;
         out->dentry = dget(sm->mnt_root);

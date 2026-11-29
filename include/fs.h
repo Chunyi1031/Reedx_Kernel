@@ -134,6 +134,8 @@ int FsMount(const char *type, const char *target);//把type类型的文件系统
 int FsMountExt2(const char *target);//把第一个ext2分区挂到target目录上
 int FsUmount(const char *target);//卸载挂在target目录上的文件系统
 int FsSync(void);//把所有文件系统的脏数据刷回磁盘
+int FsMknodSocket(const char *path);//在路径上创建一个socket节点
+int FsRealPath(const char *path, char *out, int size);//解析掉路径里的符号链接
 
 //statfs结果
 typedef struct kstatfs {
