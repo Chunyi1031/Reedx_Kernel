@@ -73,10 +73,8 @@ short PollFdReady(long fd, short want){
     if(f->pipe)return poll_pipe_ready(f);
     if(f->f && f->f->f_op && f->f->f_op->poll)return f->f->f_op->poll(f->f);
     if(f->f && ProcInodeIsMountinfo(f->f->f_inode)){
-        uint64_t seq = VfsMountSeq();
-        if(f->f->f_version == seq)return 0;
-        f->f->f_version = seq;
-        return FSPOLL_IN;
+        if(f->f->f_version == VfsMountSeq())return FSPOLL_IN;
+        return FSPOLL_IN | FSPOLL_ERR;
     }
     //普通文件/设备，恒就绪
     int acc = f->flags & O_ACCMODE;

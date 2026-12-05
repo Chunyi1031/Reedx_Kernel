@@ -52,6 +52,7 @@ struct ksocket {
     anon_obj_t  hdr;
     int         family;
     int         type;
+    int         proto;
     int         state;
     int         nonblock;
     int         flags;
@@ -75,6 +76,7 @@ struct ksocket {
     _Bool       in_accept_queue;//还在监听者的accept队列里没人取
     //全局名表链
     ksocket_t  *next_named;
+    ksocket_t  *next_nl;//netlink全局链
     //对端凭据
     pid_t       peer_pid;
     //数据报队列(SOCK_DGRAM)
@@ -91,6 +93,7 @@ struct ksocket {
 };
 
 static ksocket_t *g_named = NULL;//已bind的socket链
+static ksocket_t *g_nl = NULL;//netlink socket链
 
 static ksocket_t *sk_find_named(const char *path);//按路径找监听socket
 
@@ -138,10 +141,6 @@ static short sk_poll(anon_obj_t *o, short want){
     if(s->peer && (sk_free(s->peer) > 0))rv |= FSPOLL_OUT;
     if(s->type == SOCK_DGRAM && s->state == SS_CONNECTED)rv |= FSPOLL_OUT;
     if(!s->peer && (s->state == SS_CONNECTED) && (s->type != SOCK_DGRAM))rv |= FSPOLL_HUP;
-    if(s->type != SOCK_DGRAM && s->peer && s->peer->in_accept_queue){
-        rv |= FSPOLL_IN;
-        rv |= FSPOLL_HUP;
-    }
     return rv;
 }
 
@@ -300,6 +299,7 @@ static int64_t sk_read(anon_obj_t *o, char *buf, uint64_t len){
     if(s->shut_rd)return 0;
     while(1){
         if(s->dgram_count > 0)return sk_dgram_pop(s, buf, len, NULL);
+        if(s->family == AF_NETLINK && !s->proto)return -EIO;
         if(s->rc > 0){
             uint32_t n = sk_get(s,buf,(uint32_t)(len > SKBUF_SIZE ? SKBUF_SIZE : len));
             PollWakeAll();
@@ -308,15 +308,6 @@ static int64_t sk_read(anon_obj_t *o, char *buf, uint64_t len){
         if(s->type == SOCK_DGRAM)return -EAGAIN;
         if(s->peer_eof || !s->peer)return 0;
         if(s->nonblock)return -EAGAIN;
-        {
-            _Bool queued = s->peer && s->peer->in_accept_queue;
-            int w = PollWait(s->peer_eof ? 0 : (queued ? 2000 : -1));
-            if(w == POLL_WAIT_INTR)return -EINTR;
-            if(w == POLL_WAIT_TIMEOUT){
-                if(queued)return 0;
-                return -EAGAIN;
-            }
-        }
     }
 }
 
@@ -332,11 +323,47 @@ static sk_anc_t *sk_make_cred(ksocket_t *dst){
     return a;
 }
 
+//对NETLINK_ROUTE请求回一个最小应答
+static int64_t sk_nl_reply(ksocket_t *s, const char *buf, uint64_t len){
+    if(!buf || len < 16)return (int64_t)len;
+    uint16_t type = 0, flags = 0;
+    uint32_t seq = 0;
+    uint32_t mypid = s->nl_pid;
+    memcpy(&type,  buf + 4, 2);
+    memcpy(&flags, buf + 6, 2);
+    memcpy(&seq,   buf + 8, 4);
+    uint8_t out[40];
+    memset(out, 0, sizeof(out));
+    if(flags & 0x300){
+        uint32_t l = 20, t = 3, err = 0;
+        memcpy(out + 0, &l, 4);
+        memcpy(out + 4, &t, 2);
+        memcpy(out + 8, &seq, 4);
+        memcpy(out + 12, &mypid, 4);
+        memcpy(out + 16, &err, 4);
+        sk_dgram_push(s, (const char*)out, 20, "");
+    }else{
+        uint32_t l = 36, t = 2, err = 0, hl = 16;
+        memcpy(out + 0, &l, 4);
+        memcpy(out + 4, &t, 2);
+        memcpy(out + 8, &seq, 4);
+        memcpy(out + 12, &mypid, 4);
+        memcpy(out + 16, &err, 4);
+        memcpy(out + 20, &hl, 4);
+        memcpy(out + 24, &type, 2);
+        memcpy(out + 26, buf + 6, 2);
+        memcpy(out + 28, &seq, 4);
+        memcpy(out + 32, buf + 12, 4);
+        sk_dgram_push(s, (const char*)out, 36, "");
+    }
+    return (int64_t)len;
+}
+
 //写
 static int64_t sk_write(anon_obj_t *o, const char *buf, uint64_t len){
     ksocket_t *s = (ksocket_t*)o;
     if(!s || !buf)return -EINVAL;
-    if(s->family == AF_NETLINK)return (int64_t)len;
+    if(s->family == AF_NETLINK)return (s->proto == 0) ? sk_nl_reply(s, buf, len) : (int64_t)len;//NETLINK_ROUTE在内核里合成一个空应答
     if(s->type == SOCK_DGRAM){
         ksocket_t *dst = s->peer;
         if(!dst && s->state == SS_CONNECTED && s->path[0])dst = sk_find_named(s->path);
@@ -381,6 +408,10 @@ static void sk_release(anon_obj_t *o){
         }
         pp = &(*pp)->next_named;
     }
+    //从netlink全局链摘掉
+    for(ksocket_t **q = &g_nl; *q; q = &(*q)->next_nl){
+        if(*q == s){ *q = s->next_nl; break; }
+    }
     for(int i = 0;i < s->npending;i ++){
         ksocket_t *c = s->pending[i];
         if(!c)continue;
@@ -417,6 +448,7 @@ static const anon_ops_t g_sk_ops = {
 void *SockFromFd(long fd){
     anon_obj_t *o = (anon_obj_t*)AnonFromFd(fd);
     if(!o || o->kind != ANON_SOCKET)return NULL;
+    if(current_task && (fd >= 0) && (fd < MAX_FD))((ksocket_t*)o)->nonblock = (current_task->files[fd].flags & O_NONBLOCK) ? 1 : 0;//阻塞模式以fd标志为准
     return o;
 }
 
@@ -450,7 +482,13 @@ int SockCreate(int family, int type, int proto){
     //初始化并挂到fd
     s->nonblock = (type & SOCK_NONBLOCK) ? 1 : 0;
     s->flags = type;
-    int fd = sk_install(s, (type & SOCK_CLOEXEC) ? O_CLOEXEC : 0);
+    s->proto = proto;
+    //netlink socket挂到全局链
+    if(family == AF_NETLINK){
+        s->next_nl = g_nl;
+        g_nl = s;
+    }
+    int fd = sk_install(s, ((type & SOCK_CLOEXEC) ? O_CLOEXEC : 0) | ((type & SOCK_NONBLOCK) ? O_NONBLOCK : 0));
     return fd;
 }
 
@@ -476,7 +514,7 @@ int SockPair(int family, int type, int proto, long *fd0, long *fd1){
     b->peer = a;
     a->state = b->state = SS_CONNECTED;
     a->peer_pid = b->peer_pid = current_task ? current_task->pid : 0;
-    int cflags = (type & SOCK_CLOEXEC) ? O_CLOEXEC : 0;
+    int cflags = ((type & SOCK_CLOEXEC) ? O_CLOEXEC : 0) | ((type & SOCK_NONBLOCK) ? O_NONBLOCK : 0);
     int f0 = sk_install(a, cflags);
     if(f0 < 0){
         AnonPut(b);
@@ -520,6 +558,12 @@ int SockIsNetlink(int fd){
     return s && (s->family == AF_NETLINK);
 }
 
+//取socket的地址族
+int SockFamily(int fd){
+    ksocket_t *s = (ksocket_t*)SockFromFd(fd);
+    return s ? s->family : -1;
+}
+
 //该socket是否已绑定到unix路径
 int SockIsUnixBound(int fd){
     ksocket_t *s = (ksocket_t*)SockFromFd(fd);
@@ -543,6 +587,73 @@ int SockGetNameNetlink(int fd, uint32_t *out_pid, uint32_t *out_groups){
     if(out_pid)*out_pid = s->nl_pid ? s->nl_pid : (uint32_t)(current_task ? current_task->pid : 1);
     if(out_groups)*out_groups = s->nl_groups;
     return 0;
+}
+
+//向netlink uevent组广播一条 uevent
+void SockNetlinkUevent(const char *action, const char *devpath, const char *devname, uint32_t major, uint32_t minor, const char *devtype){
+    char payload[512];
+    int n = 0;
+    n += sprintf(payload + n, "%s@%s", action, devpath); payload[n++] = 0;
+    n += sprintf(payload + n, "ACTION=%s", action);  payload[n++] = 0;
+    n += sprintf(payload + n, "DEVPATH=%s", devpath); payload[n++] = 0;
+    n += sprintf(payload + n, "SUBSYSTEM=block");     payload[n++] = 0;
+    n += sprintf(payload + n, "MAJOR=%u", major);     payload[n++] = 0;
+    n += sprintf(payload + n, "MINOR=%u", minor);     payload[n++] = 0;
+    n += sprintf(payload + n, "DEVNAME=%s", devname); payload[n++] = 0;
+    n += sprintf(payload + n, "DEVTYPE=%s", devtype); payload[n++] = 0;
+    n += sprintf(payload + n, "SEQNUM=%u", (unsigned)(rtc_get_epoch() & 0xffffffffu)); payload[n++] = 0;
+    for(ksocket_t *s = g_nl; s; s = s->next_nl){
+        if(!(s->nl_groups & 1u))continue;
+        sk_anc_t *a = (sk_anc_t*)Pmm_MallocVirt(1);
+        if(a){
+            memset(a, 0, PAGE_SIZE);
+            a->has_cred = true;
+            a->pid = 0;
+            a->uid = 0;
+            a->gid = 0;
+        }
+        sk_dgram_push_anc(s, payload, (uint32_t)n, NULL, a);
+    }
+    PollWakeAll();
+}
+
+//向netlink组广播或向pid单播一条消息
+int64_t SockNetlinkSend(int fd, const char *buf, uint64_t len, uint32_t nl_groups, uint32_t nl_pid){
+    if(!buf || !len)return 0;
+    ksocket_t *self = (ksocket_t*)SockFromFd(fd);
+    if(self && !nl_groups && !nl_pid && (self->proto == 0))return sk_nl_reply(self, buf, len);
+    int sent = 0;
+    if(nl_groups){
+        for(ksocket_t *s = g_nl; s; s = s->next_nl){
+            if(!(s->nl_groups & nl_groups))continue;
+            sk_anc_t *a = (sk_anc_t*)Pmm_MallocVirt(1);
+            if(a){
+                memset(a, 0, PAGE_SIZE);
+                a->has_cred = true;
+                a->pid = 0;
+                a->uid = 0;
+                a->gid = 0;
+            }
+            sk_dgram_push_anc(s, buf, (uint32_t)len, NULL, a);
+            sent++;
+        }
+    }else if(nl_pid){
+        for(ksocket_t *s = g_nl; s; s = s->next_nl){
+            if(s->nl_pid != nl_pid)continue;
+            sk_anc_t *a = (sk_anc_t*)Pmm_MallocVirt(1);
+            if(a){
+                memset(a, 0, PAGE_SIZE);
+                a->has_cred = true;
+                a->pid = 0;
+                a->uid = 0;
+                a->gid = 0;
+            }
+            sk_dgram_push_anc(s, buf, (uint32_t)len, NULL, a);
+            sent++;
+        }
+    }
+    PollWakeAll();
+    return (int64_t)len;
 }
 
 //开始监听
@@ -586,7 +697,6 @@ int SockConnect(int fd, const char *path){
     if(l->npending > 0 && l->pend_since && rtc_get_epoch() - l->pend_since >= 2)return -ECONNREFUSED;
     ksocket_t *srv = sk_alloc(AF_UNIX,c->type);
     if(!srv)return -ENOMEM;
-    srv->nonblock = l->nonblock;
     srv->peer = c;
     c->peer = srv;
     memcpy(srv->path, l->path, sizeof(srv->path));
@@ -668,6 +778,13 @@ int SockGetName(int fd, ksockaddr_un_t *out, int *outlen, _Bool peer){
 int SockSetOpt(int fd, int level, int optname, const void *val, int len){
     ksocket_t *s = (ksocket_t*)SockFromFd(fd);
     if(!s)return -ENOTSOCK;
+    if(level == 270){
+        if(s->family != AF_NETLINK)return 0;
+        int grp = (val && len >= 4) ? *(const int*)val : 0;
+        if(optname == 1 && grp > 0 && grp <= 32)s->nl_groups |= (1u << (grp - 1));//NETLINK_ADD_MEMBERSHIP
+        else if(optname == 2 && grp > 0 && grp <= 32)s->nl_groups &= ~(1u << (grp - 1));//NETLINK_DROP_MEMBERSHIP
+        return 0;
+    }
     if(level != SOL_SOCKET)return 0;
     switch(optname){
         case SO_PASSCRED:
@@ -693,7 +810,7 @@ int SockGetOpt(int fd, int level, int optname, void *val, int *len){
     switch(optname){
         case SO_TYPE:
             if(*len < 4)return -EINVAL;
-            *(int*)val = s->type;
+            *(int*)val = s->flags & 0xff;//报原始类型
             *len = 4;
             return 0;
         case SO_ERROR:
@@ -767,6 +884,19 @@ int64_t SockRecvFrom(int fd, char *buf, uint64_t len, char *from_path){
     if(s->dgram_count > 0)return sk_dgram_pop(s, buf, len, from_path);
     if(from_path)from_path[0] = 0;
     return sk_read((anon_obj_t*)s, buf, len);
+}
+
+//窥探下一条数据报
+int64_t SockRecvPeek(int fd, char *buf, uint64_t len){
+    ksocket_t *s = (ksocket_t*)SockFromFd(fd);
+    if(!s)return -ENOTSOCK;
+    if(!s->dgram_head)return -EAGAIN;
+    uint64_t n = s->dgram_head->len;
+    if(buf && len && n){
+        uint64_t c = n < len ? n : len;
+        memcpy(buf, s->dgram_head->data, c);
+    }
+    return (int64_t)n;
 }
 
 //cmsghdr
@@ -867,7 +997,7 @@ int64_t SockSendMsg(int fd, const char *buf, uint64_t len, const char *ctl, uint
     sk_anc_t *a = sk_anc_parse(ctl, ctllen);
     if(s->family == AF_NETLINK){
         if(a)sk_anc_free(a);
-        return (int64_t)len;
+        return (s->proto == 0) ? sk_nl_reply(s, buf, len) : (int64_t)len;
     }
     if(s->type == SOCK_DGRAM){
         ksocket_t *dst = s->peer;

@@ -10,11 +10,14 @@
 #include <fs.h>
 #include <mm/kslab.h>
 #include <print.h>
+#include <task.h>
 
 static struct list_node g_mount_list;
 static uint32_t g_nr_mounts;//当前挂载数量
 static volatile uint64_t g_mount_seq = 1;//挂载表版本号,每次挂载表变化自增
 static struct kmem_cache *g_mnt_cache;//挂载结构缓存
+static struct kmem_cache *g_ns_cache;//命名空间结构缓存
+static uint32_t g_mnt_id_seq;//挂载唯一编号分配器
 static int g_mnt_ready;
 
 static inline void l_add_tail(struct list_node *n, struct list_node *head){
@@ -22,6 +25,12 @@ static inline void l_add_tail(struct list_node *n, struct list_node *head){
     n->next = head;
     head->prev->next = n;
     head->prev = n;
+}
+static inline void l_add_head(struct list_node *n, struct list_node *head){
+    n->next = head->next;
+    n->prev = head;
+    head->next->prev = n;
+    head->next = n;
 }
 static inline void l_del(struct list_node *n){
     n->prev->next = n->next;
@@ -36,6 +45,7 @@ static void mnt_init(void){
     g_mount_list.next = &g_mount_list;
     g_nr_mounts = 0;
     g_mnt_cache = KslabCreate("vfsmount", sizeof(struct vfsmount));
+    g_ns_cache = KslabCreate("mntns", sizeof(struct mnt_namespace));
     g_mnt_ready = 1;
 }
 
@@ -51,6 +61,8 @@ struct vfsmount *MntAlloc(void){
     m->mnt_child.next = &m->mnt_child;
     m->mnt_children.prev = &m->mnt_children;
     m->mnt_children.next = &m->mnt_children;
+    m->mnt_mp_node.prev = m->mnt_mp_node.next = NULL;
+    m->mnt_ns_node.prev = m->mnt_ns_node.next = NULL;
     return m;
 }
 
@@ -58,6 +70,11 @@ struct vfsmount *MntAlloc(void){
 void MntFree(struct vfsmount *m){
     if(!m || !g_mnt_cache)return;
     KslabFree(g_mnt_cache, m);
+}
+
+//全局挂载链头
+struct list_node *VfsMountList(void){
+    return &g_mount_list;
 }
 
 //内核挂载
@@ -69,6 +86,7 @@ struct vfsmount *VfsKernMount(struct super_block *sb, struct dentry *root, uint3
     m->mnt_sb = sb;
     m->mnt_root = root;
     m->mnt_flags = flags;
+    m->mnt_id = ++ g_mnt_id_seq;
     m->mnt_parent = NULL;
     m->mnt_mountpoint = NULL;
     l_add_tail(&m->mnt_list, &g_mount_list);
@@ -81,16 +99,26 @@ int VfsAttachMount(struct vfsmount *parent, struct dentry *mountpoint,struct vfs
     if(!parent || !mountpoint || !child)return -EINVAL;
     if(!parent->mnt_sb)return -EINVAL;
     if(!mountpoint->d_inode)return -ENOENT;//挂载点不存在
-    if(mountpoint->d_inode->i_sb != parent->mnt_sb)return -EINVAL;
-    if(child->mnt_parent)return -EBUSY;//已挂载
-    if(mountpoint->d_mounted)return -EBUSY;//该目录已有挂载点
+    if(mountpoint->d_inode->i_sb != parent->mnt_sb){
+        printk(PRINTK_WARNING"AMNT sb-mismatch mp='%s' pid=%d", mountpoint->d_name, current_task?(int)current_task->pid:-1);
+        return -EINVAL;
+    }
+    if(child->mnt_parent){
+        printk(PRINTK_WARNING"AMNT already-mounted mp='%s' pid=%d", mountpoint->d_name, current_task?(int)current_task->pid:-1);
+        return -EBUSY;//已挂载
+    }
     for(struct vfsmount *p = parent;p;p = p->mnt_parent){
         if(p == child)return -EINVAL;
     }
     child->mnt_parent = parent;
     child->mnt_mountpoint = mountpoint;
-    mountpoint->d_mounted = child;
+    child->mnt_ns = MntNsCurrentId();//挂载归当前任务的命名空间
+    l_add_head(&child->mnt_mp_node, &mountpoint->d_mounts);//新挂载在前
     mountpoint->d_flags |= DCACHE_MOUNTED;
+    if(child->mnt_ns){
+        struct mnt_namespace *ns = current_task ? current_task->fs_mntns : NULL;
+        if(ns)l_add_tail(&child->mnt_ns_node, &ns->mounts);
+    }
     l_add_tail(&child->mnt_child, &parent->mnt_children);
     return 0;
 }
@@ -101,15 +129,17 @@ int VfsDetachMount(struct vfsmount *m){
     if(m->mnt_children.next != &m->mnt_children)return -EBUSY;//有子挂载
     //从父挂载移除
     if(m->mnt_mountpoint){
-        m->mnt_mountpoint->d_mounted = NULL;
-        m->mnt_mountpoint->d_flags  &= ~DCACHE_MOUNTED;
+        l_del(&m->mnt_mp_node);
+        if(m->mnt_mountpoint->d_mounts.next == &m->mnt_mountpoint->d_mounts)m->mnt_mountpoint->d_flags &= ~DCACHE_MOUNTED;
         l_del(&m->mnt_child);
         m->mnt_parent     = NULL;
         m->mnt_mountpoint = NULL;
     }
+    if(m->mnt_ns_node.next)l_del(&m->mnt_ns_node);//从所属命名空间的链上摘下
     l_del(&m->mnt_list);
     if(g_nr_mounts)g_nr_mounts --;
     g_mount_seq ++;//挂载表变了
+    if(m->mnt_root)dput(m->mnt_root);//还回根dentry引用
     MntFree(m);//释放挂载结构
     return 0;
 }
@@ -132,6 +162,51 @@ void VfsMountWalk(void (*cb)(struct vfsmount *m, void *ctx), void *ctx){
         struct vfsmount *m = (struct vfsmount*)((char*)pos - __builtin_offsetof(struct vfsmount, mnt_list));
         cb(m, ctx);
     }
+}
+
+//当前任务的命名空间编号(没有就是启动命名空间0)
+uint32_t MntNsCurrentId(void){
+    if(current_task && current_task->fs_mntns)return current_task->fs_mntns->id;
+    return 0;
+}
+
+//分配一个挂载命名空间
+struct mnt_namespace *MntNsAlloc(void){
+    mnt_init();
+    if(!g_ns_cache)return NULL;
+    static uint32_t next_id = 1;
+    struct mnt_namespace *ns = (struct mnt_namespace*)KslabZalloc(g_ns_cache);
+    if(!ns)return NULL;
+    ns->id = next_id ++;
+    if(!ns->id)ns->id = next_id ++;//绕开0
+    ns->refs = 1;
+    ns->mounts.prev = &ns->mounts;
+    ns->mounts.next = &ns->mounts;
+    return ns;
+}
+
+//引用命名空间
+void MntNsGet(struct mnt_namespace *ns){
+    if(ns)ns->refs ++;
+}
+
+//释放引用, 归零时回收该命名空间的所有挂载
+void MntNsPut(struct mnt_namespace *ns){
+    if(!ns)return;
+    if(-- ns->refs)return;
+    FsMountNsPrune(ns);//回收本命名空间的全部挂载(在全局锁内)
+    KslabFree(g_ns_cache, ns);
+}
+
+//取当前任务在这个目录上可见的挂载(新挂载在前)
+struct vfsmount *VfsPickMount(struct dentry *d){
+    if(!d || d->d_mounts.next == &d->d_mounts)return NULL;
+    uint32_t ns = MntNsCurrentId();
+    for(struct list_node *n = d->d_mounts.next;n != &d->d_mounts;n = n->next){
+        struct vfsmount *m = (struct vfsmount*)((uintptr_t)n - __builtin_offsetof(struct vfsmount, mnt_mp_node));
+        if(m->mnt_ns == 0 || m->mnt_ns == ns)return m;
+    }
+    return NULL;
 }
 
 struct dentry *VfsDotDot(struct vfsmount **mnt_io, struct dentry *dentry){    if(!mnt_io || !dentry)return NULL;

@@ -455,11 +455,36 @@ typedef struct proc_mountinfo_ctx {
     int   cap;
     int   len;
     int   id;
+    char  prefix[128];
+    uint32_t clone_id;
 } proc_mountinfo_ctx_t;
+
+//找本命名空间里把根绑到临时目录的克隆挂载,得到前缀路径
+static void ns_root_clone_prefix(char *out, int cap, uint32_t *clone_id){
+    out[0] = 0;
+    *clone_id = 0;
+    uint32_t ns = (current_task && current_task->fs_mntns) ? current_task->fs_mntns->id : 0;
+    if(!ns)return;
+    const struct path *groot = VfsRoot();
+    if(!groot || !groot->dentry)return;
+    struct list_node *head = VfsMountList();
+    for(struct list_node *it = head->next; it != head; it = it->next){
+        struct vfsmount *m = (struct vfsmount*)((char*)it - __builtin_offsetof(struct vfsmount, mnt_list));
+        if(m->mnt_ns != ns || !m->mnt_parent || !m->mnt_mountpoint)continue;
+        if(m->mnt_root != groot->dentry)continue;
+        struct path p;
+        p.dentry = m->mnt_mountpoint;
+        p.mnt = m->mnt_parent;
+        if(d_path(&p, out, cap) >= 0)*clone_id = m->mnt_id;
+        return;
+    }
+}
 
 static void proc_mountinfo_one(struct vfsmount *m, void *ctx){
     proc_mountinfo_ctx_t *c = (proc_mountinfo_ctx_t*)ctx;
     if(!m || (c->len >= (c->cap - 1)))return;
+    uint32_t ns = (current_task && current_task->fs_mntns) ? current_task->fs_mntns->id : 0;
+    if(m->mnt_ns && m->mnt_ns != ns)return;
     char path[128];
     struct path p;
     if(m->mnt_parent && m->mnt_mountpoint){
@@ -469,10 +494,26 @@ static void proc_mountinfo_one(struct vfsmount *m, void *ctx){
         p.dentry = m->mnt_root;
         p.mnt = NULL;
     }
-    if(d_path(&p, path, (int)sizeof(path)) < 0)return;
+    if(d_path(&p, path, (int)sizeof(path)) < 0)
+        return;
+    //挂在克隆根下的挂载,路径要带上克隆前缀
+    if(c->prefix[0] && m->mnt_id != c->clone_id){
+        int pl = (int)strlen(c->prefix);
+        int pp = (int)strlen(path);
+        _Bool hit = (pp >= pl) && (strncmp(path, c->prefix, (size_t)pl) == 0);
+        if(!hit && pl + pp < (int)sizeof(path)){
+            char tmp[128];
+            memcpy(tmp, path, (size_t)pp + 1);
+            memcpy(path, c->prefix, (size_t)pl);
+            memcpy(path + pl, tmp, (size_t)pp + 1);
+        }
+    }
     const char *type = (m->mnt_sb && m->mnt_sb->s_type_name[0]) ? m->mnt_sb->s_type_name : "unknown";
-    c->id ++;
-    int n = sprintf(c->buf + c->len, "%d %d 0:41 / %s rw - %s %s rw\n",c->id, 0, path, type, type);
+    unsigned dev = (m->mnt_sb && m->mnt_sb->s_dev > 0) ? (unsigned)m->mnt_sb->s_dev : 0;
+    unsigned parent = m->mnt_parent ? m->mnt_parent->mnt_id : m->mnt_id;
+    const char *mopts = (m->mnt_flags & MS_RDONLY) ? "ro" : "rw";
+    const char *sopts = (m->mnt_sb && (m->mnt_sb->s_flags & MS_RDONLY)) ? "ro" : "rw";
+    int n = sprintf(c->buf + c->len, "%u %u 0:%u / %s %s - %s %s %s\n",(unsigned)m->mnt_id, parent, dev, path, mopts, type, type, sopts);
     if(n > 0)c->len += n;
 }
 
@@ -482,6 +523,7 @@ static int proc_gen_mountinfo(char *out, int cap){
     c.cap = cap;
     c.len = 0;
     c.id  = 0;
+    ns_root_clone_prefix(c.prefix, (int)sizeof(c.prefix), &c.clone_id);
     VfsMountWalk(proc_mountinfo_one, &c);
     return c.len;
 }
@@ -495,6 +537,14 @@ int ProcInodeIsMountinfo(struct inode *inode){
     return ii->kind == PROC_K_MOUNTINFO;
 }
 
+//消费指定fd上的挂载表变化通知
+void ProcMountInfoConsumeFd(int fd){
+    if(!current_task || fd < 0 || fd >= MAX_FD)return;
+    fs_file_t *ff = &current_task->files[fd];
+    if(!ff->used || !ff->f || !ff->inode)return;
+    if(ProcInodeIsMountinfo(ff->inode))ff->f->f_version = VfsMountSeq();
+}
+
 //内核命令行
 static int proc_gen_cmdline_root(char *out, int cap){
     return sprintf(out, "root=/dev/nvme0n1p2 rw console=ttyS0\n");
@@ -502,7 +552,11 @@ static int proc_gen_cmdline_root(char *out, int cap){
 
 // /proc/<pid>/fdinfo/<fd>内容
 static int proc_gen_fdinfo(char *out, int cap, uint32_t pid, uint32_t fd){
-    int n = sprintf(out, "pos:\t0\nflags:\t02\nmnt_id:\t0\nino:\t0\n");
+    uint32_t mid = 0;
+    if(current_task && (int)fd >= 0 && (int)fd < MAX_FD && pid == (uint32_t)current_task->pid &&
+       current_task->files[fd].used && current_task->files[fd].mnt)
+        mid = current_task->files[fd].mnt->mnt_id;
+    int n = sprintf(out, "pos:\t0\nflags:\t02\nmnt_id:\t%u\nino:\t0\n", mid);
     if(n >= cap)return n;
     if(!current_task || (int)fd < 0 || (int)fd >= MAX_FD)return n;
     if(pid != (uint32_t)current_task->pid)return n;
@@ -611,6 +665,7 @@ static int64_t proc_read(struct file *f, char *buf, uint64_t len, uint64_t *pos)
     char tmp[PROC_BUF_MAX];
     int n = proc_gen(tmp, (int)sizeof(tmp), ii);
     if(n < 0)return n;
+    if(ii->kind == PROC_K_MOUNTINFO && *pos == 0)f->f_version = VfsMountSeq();//挂载表读完一遭后消费掉挂载变化通知
     //从临时缓冲区拷贝到用户缓冲区
     uint64_t off = *pos;
     if(off >= (uint64_t)n)return 0;

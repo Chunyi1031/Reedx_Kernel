@@ -101,6 +101,8 @@ struct dentry *d_alloc(struct dentry *parent, const char *name){
     d->d_fsnode.prev = d->d_fsnode.next = NULL;
     d->d_hash.prev  = d->d_hash.next  = NULL;
     d->d_lru.prev   = d->d_lru.next   = NULL;
+    d->d_mounts.prev = &d->d_mounts;
+    d->d_mounts.next = &d->d_mounts;
     //挂进父目录的子链
     if(parent){
         uint64_t flags;
@@ -275,7 +277,7 @@ static void dc_shrink(void){
         for(n = g_d_lru.next;n != &g_d_lru;n = n->next){
             struct dentry *d = lru_entry(n);
             //挂载点与"有子目录"的 dentry 先留着
-            if(d->d_mounted)continue;
+            if(d->d_mounts.next != &d->d_mounts)continue;
             if(d->d_subdirs.next != &d->d_subdirs)continue;
             if(d->d_alias.next)continue;
             if(d->d_fsnode.next)continue;
@@ -313,7 +315,7 @@ void dput(struct dentry *dentry){
     }
     dentry->d_count --;
     int last = (dentry->d_count == 0);
-    if(last && !dentry->d_mounted && !dentry->d_alias.next)l_add_tail(&dentry->d_lru, &g_d_lru);
+    if(last && dentry->d_mounts.next == &dentry->d_mounts && !dentry->d_alias.next)l_add_tail(&dentry->d_lru, &g_d_lru);
     spin_unlock_irqrestore(&g_dc_lock, flags);
     if(last)dc_shrink();
 }

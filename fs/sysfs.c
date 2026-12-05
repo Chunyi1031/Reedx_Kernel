@@ -9,6 +9,8 @@
 #include <vfs.h>
 #include <fs.h>
 #include <klib.h>
+#include <kstring.h>
+#include <socket.h>
 #include <drives/blkdev.h>
 
 #define SYSFS_BUF_MAX  256//单个属性文件的内容上限
@@ -23,21 +25,30 @@ enum {
     SYS_K_RO,       // 是否只读
     SYS_K_REMOVABLE,// 是否可移动
     SYS_K_DEV,      // 合成的 主:次 设备号
+    SYS_K_UEVENT,   // uevent属性
     SYS_K_KERNELDIR,// /sys/kernel
     SYS_K_OSTYPE,   // 系统名
     SYS_K_OSRELEASE,// 内核版本号
     SYS_K_VERSION,  // 编译信息
     SYS_K_DEVICESDIR,// /sys/devices
+    SYS_K_DEVBLOCKDIR,// /sys/devices/block
     SYS_K_CLASSDIR, // /sys/class
     SYS_K_CLASSBLOCK,// /sys/class/block
     SYS_K_FSDIR,    // /sys/fs
-    SYS_K_CGROUPDIR // /sys/fs/cgroup
+    SYS_K_CGROUPDIR, // /sys/fs/cgroup
+    SYS_K_SYSDEVDIR,   // /sys/dev
+    SYS_K_SYSDEVBLOCK, // /sys/dev/block
+    SYS_K_SYSDEVCHAR,  // /sys/dev/char
+    SYS_K_SYSDEVBDEV,  // /sys/dev/block/<主:次> 目录
+    SYS_K_SYSDEVBLINK, // /sys/dev/block/<主:次> 符号链接
+    SYS_K_SUBSYS       // <设备>/subsystem 符号链接
 };
 
 //每个sysfs inode的私有信息
 typedef struct sysfs_inode_info {
     uint32_t kind;//本inode的种类(SYS_K_*)
     uint32_t idx; //块设备下标(kind与块设备相关时有效)
+    char     link[64];//符号链接目标
 } sysfs_inode_info_t;
 
 #define SYSFS_INFO(ino) ((sysfs_inode_info_t*)(ino)->i_private)
@@ -47,6 +58,7 @@ typedef struct sysfs_inode_info {
 #define SYSFS_INO_BLOCKDIR    2ULL
 #define SYSFS_INO_KERNELDIR   3ULL
 #define SYSFS_INO_DEVICESDIR  4ULL
+#define SYSFS_INO_DEVBLOCKDIR 12ULL
 #define SYSFS_INO_CLASSDIR    5ULL
 #define SYSFS_INO_CLASSBLOCK  6ULL
 #define SYSFS_INO_OSTYPE      7ULL
@@ -54,8 +66,15 @@ typedef struct sysfs_inode_info {
 #define SYSFS_INO_VERSION     9ULL
 #define SYSFS_INO_FSDIR       10ULL
 #define SYSFS_INO_CGROUPDIR   11ULL
+#define SYSFS_INO_SYSDEVDIR    13ULL
+#define SYSFS_INO_SYSDEVBLOCK  14ULL
+#define SYSFS_INO_SYSDEVCHAR   15ULL
 #define SYSFS_INO_BDEV(i)     ((uint64_t)(100 + (uint64_t)(i) * 4))
 #define SYSFS_INO_BDEV_F(i,k) ((uint64_t)(100 + (uint64_t)(i) * 4 + 1 + (k)))
+#define SYSFS_INO_SYSDEVB(i)     ((uint64_t)(200 + (uint64_t)(i) * 4))
+#define SYSFS_INO_SYSDEVB_F(i,k) ((uint64_t)(200 + (uint64_t)(i) * 4 + 1 + (k)))
+#define SYSFS_INO_SUBSYS(i)      ((uint64_t)(300 + (uint64_t)(i) * 2))
+#define SYSFS_INO_SYSDEVB_SUBSYS(i) ((uint64_t)(300 + (uint64_t)(i) * 2 + 1))
 
 //块设备目录下的属性文件
 static const struct {
@@ -66,6 +85,7 @@ static const struct {
     {"ro",        SYS_K_RO},
     {"removable", SYS_K_REMOVABLE},
     {"dev",       SYS_K_DEV},
+    {"uevent",    SYS_K_UEVENT},
 };
 #define SYSFS_NBDEVFILE ((int)(sizeof(g_sysfs_bdev_files) / sizeof(g_sysfs_bdev_files[0])))
 
@@ -83,6 +103,8 @@ static const struct {
 
 static const struct inode_operations g_sysfs_dir_iops;//目录操作表
 static const struct inode_operations g_sysfs_file_iops;//文件操作表
+static const struct inode_operations g_sysfs_link_iops;//符号链接操作表
+static const struct inode_operations g_sysfs_subsys_iops;//subsystem符号链接操作表
 static const struct file_operations g_sysfs_dir_fops;//目录遍历操作表
 static const struct file_operations g_sysfs_file_fops;//文件读操作表
 
@@ -108,6 +130,23 @@ static int sysfs_find_bdev(const char *name, uint32_t len){
     return -1;
 }
 
+//按"主:次"找块设备下标
+static int sysfs_find_bdev_devnum(const char *name, uint32_t len){
+    uint32_t maj = 0, min = 0, i = 0, st;
+    while(i < len && name[i] >= '0' && name[i] <= '9'){ maj = maj * 10 + (uint32_t)(name[i] - '0'); i ++; }
+    if(i == 0 || i >= len || name[i] != ':')return -1;
+    i ++;
+    st = i;
+    while(i < len && name[i] >= '0' && name[i] <= '9'){ min = min * 10 + (uint32_t)(name[i] - '0'); i ++; }
+    if(i != len || i == st)return -1;
+    for(int k = 0;k < g_sysfs_nbdev;k ++){
+        struct bdev *b = g_sysfs_bdev[k];
+        if(!b)continue;
+        if(b->bd_major == maj && b->bd_minor == min)return k;
+    }
+    return -1;
+}
+
 //建一个sysfs inode
 static struct inode *sysfs_iget(struct super_block *sb, uint64_t ino, uint32_t kind, uint32_t idx){
     struct inode *inode = IgetLocked(sb, ino);
@@ -127,20 +166,39 @@ static struct inode *sysfs_iget(struct super_block *sb, uint64_t ino, uint32_t k
         case SYS_K_BLOCKDIR:
         case SYS_K_KERNELDIR:
         case SYS_K_DEVICESDIR:
+        case SYS_K_DEVBLOCKDIR:
         case SYS_K_CLASSDIR:
         case SYS_K_CLASSBLOCK:
         case SYS_K_FSDIR:
         case SYS_K_CGROUPDIR:
+        case SYS_K_SYSDEVDIR:
+        case SYS_K_SYSDEVBLOCK:
+        case SYS_K_SYSDEVCHAR:
             inode->i_mode  = (uint16_t)(S_IFDIR | 0555);
             inode->i_nlink = 2;
             inode->i_op    = &g_sysfs_dir_iops;
             inode->i_fop   = &g_sysfs_dir_fops;
             break;
         case SYS_K_BLOCKDEV:
+        case SYS_K_SYSDEVBDEV:
             inode->i_mode  = (uint16_t)(S_IFDIR | 0555);
             inode->i_nlink = 2;
             inode->i_op    = &g_sysfs_dir_iops;
             inode->i_fop   = &g_sysfs_dir_fops;
+            break;
+        case SYS_K_SYSDEVBLINK: {
+            struct bdev *b = sysfs_bdev(idx);
+            inode->i_mode  = (uint16_t)(S_IFLNK | 0777);
+            inode->i_fop   = NULL;
+            inode->i_op    = &g_sysfs_link_iops;
+            if(b)inode->i_size = (uint64_t)sprintf(ii->link, "../../devices/block/%s", b->bd_name);
+            break;
+        }
+        case SYS_K_SUBSYS:
+            inode->i_mode  = (uint16_t)(S_IFLNK | 0777);
+            inode->i_fop   = NULL;
+            inode->i_op    = &g_sysfs_subsys_iops;
+            inode->i_size  = 16;
             break;
         default:
             inode->i_mode = (uint16_t)(S_IFREG | 0444);
@@ -179,9 +237,31 @@ static struct dentry *sysfs_lookup(struct inode *dir, struct dentry *dentry, uns
         if((len == 7) && (memcmp(name, "devices", 7) == 0))return sysfs_add(dir, dentry, SYSFS_INO_DEVICESDIR, SYS_K_DEVICESDIR, 0);
         if((len == 5) && (memcmp(name, "class", 5) == 0))return sysfs_add(dir, dentry, SYSFS_INO_CLASSDIR, SYS_K_CLASSDIR, 0);
         if((len == 2) && (memcmp(name, "fs", 2) == 0))return sysfs_add(dir, dentry, SYSFS_INO_FSDIR, SYS_K_FSDIR, 0);
+        if((len == 3) && (memcmp(name, "dev", 3) == 0))return sysfs_add(dir, dentry, SYSFS_INO_SYSDEVDIR, SYS_K_SYSDEVDIR, 0);
+    }else if(ii->kind == SYS_K_SYSDEVDIR){
+        if((len == 5) && (memcmp(name, "block", 5) == 0))return sysfs_add(dir, dentry, SYSFS_INO_SYSDEVBLOCK, SYS_K_SYSDEVBLOCK, 0);
+        if((len == 4) && (memcmp(name, "char", 4) == 0))return sysfs_add(dir, dentry, SYSFS_INO_SYSDEVCHAR, SYS_K_SYSDEVCHAR, 0);
+    }else if(ii->kind == SYS_K_SYSDEVBLOCK){
+        int idx = sysfs_find_bdev_devnum(name, len);
+        if(idx >= 0)return sysfs_add(dir, dentry, SYSFS_INO_SYSDEVB(idx), SYS_K_SYSDEVBLINK, (uint32_t)idx);
+    }else if(ii->kind == SYS_K_SYSDEVBDEV){
+        struct bdev *b = sysfs_bdev(ii->idx);
+        if(b){
+            for(int k = 0;k < SYSFS_NBDEVFILE;k ++){
+                const char *n = g_sysfs_bdev_files[k].name;
+                if(strlen(n) != len || memcmp(n, name, len) != 0)continue;
+                return sysfs_add(dir, dentry, SYSFS_INO_SYSDEVB_F(ii->idx, k), g_sysfs_bdev_files[k].kind, ii->idx);
+            }
+        }
     }else if(ii->kind == SYS_K_FSDIR){
         if((len == 6) && (memcmp(name, "cgroup", 6) == 0))
             return sysfs_add(dir, dentry, SYSFS_INO_CGROUPDIR, SYS_K_CGROUPDIR, 0);
+    }else if(ii->kind == SYS_K_DEVICESDIR){
+        if((len == 5) && (memcmp(name, "block", 5) == 0))
+            return sysfs_add(dir, dentry, SYSFS_INO_DEVBLOCKDIR, SYS_K_DEVBLOCKDIR, 0);
+    }else if(ii->kind == SYS_K_DEVBLOCKDIR){
+        int idx = sysfs_find_bdev(name, len);
+        if(idx >= 0)return sysfs_add(dir, dentry, SYSFS_INO_BDEV(idx), SYS_K_BLOCKDEV, (uint32_t)idx);
     }else if(ii->kind == SYS_K_BLOCKDIR || ii->kind == SYS_K_CLASSBLOCK){
         //块设备名
         int idx = sysfs_find_bdev(name, len);
@@ -190,6 +270,8 @@ static struct dentry *sysfs_lookup(struct inode *dir, struct dentry *dentry, uns
         //设备属性文件
         struct bdev *b = sysfs_bdev(ii->idx);
         if(b){
+            if((len == 9) && (memcmp(name, "subsystem", 9) == 0))
+                return sysfs_add(dir, dentry, SYSFS_INO_SUBSYS(ii->idx), SYS_K_SUBSYS, ii->idx);
             for(int k = 0;k < SYSFS_NBDEVFILE;k ++){
                 const char *n = g_sysfs_bdev_files[k].name;
                 if(strlen(n) != len || memcmp(n, name, len) != 0)continue;
@@ -234,13 +316,42 @@ static int sysfs_iterate(struct file *f, void *ctx,int (*emit)(void *ctx, const 
             emit(ctx, "devices", 7, SYSFS_INO_DEVICESDIR, (int)S_IFDIR, 2);
             emit(ctx, "class",   5, SYSFS_INO_CLASSDIR,   (int)S_IFDIR, 3);
             emit(ctx, "fs",      2, SYSFS_INO_FSDIR,      (int)S_IFDIR, 4);
+            emit(ctx, "dev",     3, SYSFS_INO_SYSDEVDIR,  (int)S_IFDIR, 5);
             return 0;
+        case SYS_K_SYSDEVDIR:
+            emit(ctx, "block", 5, SYSFS_INO_SYSDEVBLOCK, (int)S_IFDIR, 0);
+            emit(ctx, "char",  4, SYSFS_INO_SYSDEVCHAR,  (int)S_IFDIR, 1);
+            return 0;
+        case SYS_K_SYSDEVBLOCK: {
+            for(int i = 0;i < g_sysfs_nbdev;i ++){
+                struct bdev *b = g_sysfs_bdev[i];
+                if(!b)continue;
+                char nm[32];
+                int l = sprintf(nm, "%u:%u", b->bd_major, b->bd_minor);
+                emit(ctx, nm, l, SYSFS_INO_SYSDEVB(i), (int)S_IFLNK, i);
+            }
+            return 0;
+        }
+        case SYS_K_SYSDEVBDEV: {
+            struct bdev *b = sysfs_bdev(ii->idx);
+            if(!b)return 0;
+            for(int k = 0;k < SYSFS_NBDEVFILE;k ++){
+                const char *n = g_sysfs_bdev_files[k].name;
+                emit(ctx, n, (int)strlen(n), SYSFS_INO_SYSDEVB_F(ii->idx, k), (int)S_IFREG, k);
+            }
+            return 0;
+        }
         case SYS_K_BLOCKDIR:
         case SYS_K_CLASSBLOCK:
+        case SYS_K_DEVBLOCKDIR:
             return sysfs_emit_bdevs(f, ctx, emit);
+        case SYS_K_DEVICESDIR:
+            emit(ctx, "block", 5, SYSFS_INO_DEVBLOCKDIR, (int)S_IFDIR, 0);
+            return 0;
         case SYS_K_BLOCKDEV: {
             struct bdev *b = sysfs_bdev(ii->idx);
             if(!b)return 0;
+            emit(ctx, "subsystem", 9, SYSFS_INO_SUBSYS(ii->idx), (int)S_IFLNK, 100);
             for(int k = 0;k < SYSFS_NBDEVFILE;k ++){
                 const char *n = g_sysfs_bdev_files[k].name;
                 emit(ctx, n, (int)strlen(n), SYSFS_INO_BDEV_F(ii->idx, k), (int)S_IFREG, k);
@@ -283,8 +394,16 @@ static int sysfs_gen(char *out, int cap, const sysfs_inode_info_t *ii){
         case SYS_K_REMOVABLE:
             return sprintf(out, "0\n");
         case SYS_K_DEV: {
-            if(!sysfs_bdev(ii->idx))return -ENODEV;
-            return sprintf(out, "259:%u\n", (unsigned)ii->idx);
+            struct bdev *b = sysfs_bdev(ii->idx);
+            if(!b)return -ENODEV;
+            return sprintf(out, "%u:%u\n", b->bd_major, b->bd_minor);
+        }
+        case SYS_K_UEVENT: {
+            struct bdev *b = sysfs_bdev(ii->idx);
+            if(!b)return -ENODEV;
+            return sprintf(out, "MAJOR=%u\nMINOR=%u\nDEVNAME=%s\nDEVTYPE=%s\nSUBSYSTEM=block\n",
+                b->bd_major, b->bd_minor, b->bd_name,
+                (b->bd_part_no >= 1) ? "partition" : "disk");
         }
         default:
             return -EINVAL;
@@ -312,12 +431,56 @@ static const struct inode_operations g_sysfs_dir_iops = {
     .lookup = sysfs_lookup,
 };
 
+//读符号链接目标
+static int sysfs_get_link(struct dentry *dentry, struct inode *inode, const char **target){
+    (void)dentry;
+    if(!inode || !target)return -EINVAL;
+    sysfs_inode_info_t *ii = SYSFS_INFO(inode);
+    if(!ii || ii->kind != SYS_K_SYSDEVBLINK)return -EINVAL;
+    if(!ii->link[0])return -ENOENT;
+    *target = ii->link;
+    return 0;
+}
+
+static const struct inode_operations g_sysfs_link_iops = {
+    .get_link = sysfs_get_link,
+};
+
+//读subsystem符号链接目标
+static int sysfs_get_link_subsys(struct dentry *dentry, struct inode *inode, const char **target){
+    (void)dentry; (void)inode;
+    if(!target)return -EINVAL;
+    *target = "../../class/block";
+    return 0;
+}
+
+static const struct inode_operations g_sysfs_subsys_iops = {
+    .get_link = sysfs_get_link_subsys,
+};
+
 static const struct file_operations g_sysfs_dir_fops = {
     .iterate = sysfs_iterate,
 };
 
+static int64_t sysfs_write(struct file *f, const char *buf, uint64_t len, uint64_t *pos){
+    (void)pos;
+    if(!f || !f->f_inode || !buf)return -EINVAL;
+    sysfs_inode_info_t *ii = SYSFS_INFO(f->f_inode);
+    if(!ii || ii->kind != SYS_K_UEVENT)return -EACCES;
+    struct bdev *b = sysfs_bdev(ii->idx);
+    if(!b)return -ENODEV;
+    if(len >= 3 && memcmp(buf, "add", 3) == 0){
+        char devpath[128];
+        sprintf(devpath, "/devices/block/%s", b->bd_name);
+        SockNetlinkUevent("add", devpath, b->bd_name, b->bd_major, b->bd_minor,
+                          (b->bd_part_no >= 1) ? "partition" : "disk");
+    }
+    return (int64_t)len;
+}
+
 static const struct file_operations g_sysfs_file_fops = {
     .read = sysfs_read,
+    .write = sysfs_write,
 };
 
 uint32_t SysFsInodeSize(void){

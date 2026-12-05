@@ -13,6 +13,7 @@
 
 static struct list_node g_sb_list;
 static int               g_nr_sb;
+static int               g_next_sdev = 1;
 static int               g_vfs_ready;
 
 void FsVfsInit(void){
@@ -45,6 +46,7 @@ struct super_block *SuperAlloc(const char *type_name, uint64_t magic,
     sb->s_inode_cache = ic;
     sb->s_op          = op;
     sb->s_blocksize   = 4096;
+    sb->s_dev         = ++ g_next_sdev;//每个文件系统实例一个唯一设备号
     sb->s_maxbytes    = 0x7FFFFFFFFFFFFFFFULL;
     sb->s_inodes.prev = &sb->s_inodes;
     sb->s_inodes.next = &sb->s_inodes;

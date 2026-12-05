@@ -48,6 +48,7 @@ typedef struct fs_node fs_node_t;
 struct file;
 struct inode;
 struct vfsmount;
+struct mnt_namespace;
 struct super_block;
 struct dentry;
 struct stat;
@@ -108,6 +109,9 @@ int FsOpenAt(struct dentry *dir, const char *name, int flags, fs_file_t *out);//
 int FsOpenDentry(struct dentry *d, struct vfsmount *mnt, int flags, fs_file_t *out);//按目录项再打开一次
 int FsMkdir(const char *path, int mode);//创建目录
 int FsMkdirAt(struct dentry *dir, const char *name, int mode);//在目录dentry下创建目录
+int FsMknodAt(struct dentry *dir, const char *name, uint16_t mode, uint32_t rdev);//在目录dentry下建设备节点
+int FsChroot(const char *path);//改变进程根目录
+void DevFsRegister(const char *path, uint16_t mode, uint32_t dev, const char *target);//在devtmpfs挂载前注册节点/符号链接
 int FsUnlink(const char *path, int isdir);//删除文件/目录
 int FsUnlinkAt(struct dentry *dir, const char *name, int isdir);//在目录dentry下删除
 int FsRename(const char *oldpath, const char *newpath, int flags);//改名/移动
@@ -131,8 +135,13 @@ int FsUtimeAt(struct dentry *dir, const char *name, int64_t atime, int64_t mtime
 int FsUtimeFd(fs_file_t *f, int64_t atime, int64_t mtime, int64_t ctime);//按已打开文件改时间
 int FsAccess(const char *path, int mask);//存在性/权限检查
 int FsMount(const char *type, const char *target);//把type类型的文件系统挂到target目录上
+int FsMountVfat(const char *source, const char *target);//把设备上的FAT32分区挂到target目录上
 int FsMountExt2(const char *target);//把第一个ext2分区挂到target目录上
 int FsUmount(const char *target);//卸载挂在target目录上的文件系统
+int FsBindMount(const char *src, const char *dst, int recursive);//把src绑定挂载到dst路径
+int FsBindMountAt(const char *src, struct vfsmount *mnt, struct dentry *dentry, int recursive);//把src绑定挂载到已解析的挂载点
+int FsFchdir(fs_file_t *f);//按已打开的目录fd切换工作目录
+void FsMountNsPrune(struct mnt_namespace *ns);//命名空间引用归零时回收它的全部挂载
 int FsSync(void);//把所有文件系统的脏数据刷回磁盘
 int FsMknodSocket(const char *path);//在路径上创建一个socket节点
 int FsRealPath(const char *path, char *out, int size);//解析掉路径里的符号链接
@@ -154,6 +163,7 @@ typedef struct kstatfs {
 } kstatfs_t;
 
 int FsStatFs(const char *path, kstatfs_t *st);//按路径取 statfs
+int FsStatMntId(const char *path, uint32_t *out_mnt_id);//按路径取所在挂载的mnt_id
 void FsFillStatFs(struct super_block *sb, kstatfs_t *st);//按超级块填充 statfs
 int FsExistsAt(struct dentry *dir, const char *name);//存在性检查(0存在,-ENOENT不存在)
 

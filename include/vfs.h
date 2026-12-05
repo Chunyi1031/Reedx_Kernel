@@ -40,7 +40,7 @@ struct path {
 
 //dentry 标志位
 #define DCACHE_NEGATIVE 0x00000001u // 负缓存: 这个名字查过了, 确实不存在(d_inode==NULL)
-#define DCACHE_MOUNTED  0x00000002u // 这个目录上有挂载点(d_mounted != NULL)
+#define DCACHE_MOUNTED  0x00000002u // 这个目录上有挂载点(d_mounts 非空)
 #define DCACHE_NEW      0x00000004u // 已经挂进 dcache 哈希表(方便判断是否重复插入)
 
 //挂载标志
@@ -193,7 +193,7 @@ struct dentry {
     struct list_node    d_child;    // 作为子项挂在 d_parent->d_subdirs 上的节点
     struct list_node    d_alias;    // 挂在 inode->i_dentry上的节点
     struct list_node    d_fsnode;   // ★FS 私有子链节点(tmpfs/cgroupfs 的目录子项链), 不能与 d_alias 共用
-    struct vfsmount    *d_mounted;  // 非 NULL 表示这个目录上挂了别的文件系统
+    struct list_node    d_mounts;   // 挂在这个目录上的挂载链头(新挂载在前, 按命名空间过滤可见性)
 };
 
 //打开文件描述符
@@ -209,6 +209,13 @@ struct file {
     void                *f_pipe;// 管道对象
 };
 
+//挂载命名空间: 挂载按归属命名空间隔离可见性
+struct mnt_namespace {
+    uint32_t         id;     //命名空间编号(0=启动命名空间, 不分配对象)
+    uint32_t         refs;   //引用计数
+    struct list_node mounts; //本命名空间创建的挂载(引用归零时全部回收)
+};
+
 //挂载点
 struct vfsmount {
     struct list_node   mnt_list;       // 全局挂载链(所有挂载点)
@@ -219,6 +226,10 @@ struct vfsmount {
     struct dentry     *mnt_root;       //本文件系统的根 dentry
     struct super_block *mnt_sb;        // 对应的超级块
     uint32_t           mnt_flags;      // MS_* 每挂载点独立的标志(只读等)
+    uint32_t           mnt_ns;         // 所属挂载命名空间(0=启动命名空间, 全局可见)
+    uint32_t           mnt_id;         // 挂载唯一编号(mountinfo ID)
+    struct list_node   mnt_mp_node;    // 作为挂载点挂在 dentry->d_mounts 上的节点
+    struct list_node   mnt_ns_node;    // 挂在所属命名空间 mounts 链上的节点
 };
 
 
@@ -262,16 +273,23 @@ uint32_t FileCount(void);//已打开文件数
 struct vfsmount *MntAlloc(void);
 void             MntFree(struct vfsmount *m);
 struct vfsmount *VfsKernMount(struct super_block *sb, struct dentry *root, uint32_t flags);//内核挂载
+struct list_node *VfsMountList(void);//全局挂载链头
 int              VfsAttachMount(struct vfsmount *parent, struct dentry *mountpoint,struct vfsmount *child);//把子挂载挂到目录上
 int              VfsDetachMount(struct vfsmount *m);//卸载
 void             VfsMountWalk(void (*cb)(struct vfsmount *m, void *ctx), void *ctx);//遍历所有挂载点
 uint64_t         VfsMountSeq(void);
 void             VfsMountSeqBump(void);
-int              ProcInodeIsMountinfo(struct inode *inode);
+int              ProcInodeIsMountinfo(struct inode *inode);//该inode是否是procfs的挂载表
+void             ProcMountInfoConsumeFd(int fd);//消费指定fd上的挂载表变化通知
 int              VfsMountNew(struct vfsmount *parent, struct dentry *mountpoint, const char *type);//在目录上新建并挂载ramfs/tmpfs
 struct dentry   *VfsDotDot(struct vfsmount **mnt_io, struct dentry *dentry);
 uint32_t         VfsMountCount(void);
 void             VfsDumpMounts(void);
+struct vfsmount *VfsPickMount(struct dentry *d);//取当前任务在这个目录上可见的挂载(新挂载在前)
+struct mnt_namespace *MntNsAlloc(void);//分配一个挂载命名空间
+void             MntNsGet(struct mnt_namespace *ns);//引用命名空间
+void             MntNsPut(struct mnt_namespace *ns);//释放引用, 归零时回收其全部挂载
+uint32_t         MntNsCurrentId(void);//当前任务的命名空间编号(没有则0)
 
 //路径解析
 int path_lookup(const char *path, const struct path *root, unsigned flags, struct path *out);//解析完整路径

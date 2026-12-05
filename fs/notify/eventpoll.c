@@ -14,6 +14,7 @@
 #include <syscalls.h>
 #include <kstring.h>
 #include <print.h>
+#include <socket.h>
 
 //单个被监视的fd
 typedef struct epitem {
@@ -32,12 +33,17 @@ typedef struct epoll_inst {
 } epoll_inst_t;
 
 //算出一个表项当前应报告的就绪位
-static short ep_item_ready(epitem_t *it){
+static short ep_item_ready(epitem_t *it, _Bool consume){
     short rv = PollFdReady(it->fd, (short)it->events);
     rv &= (short)((it->events & 0xFFFF) | FSPOLL_ERR | FSPOLL_HUP | FSPOLL_NVAL);
     if(it->events & EP_ET){
         short rise = (short)(rv & ~it->last_ready);
-        it->last_ready = rv;
+        if(consume){
+            it->last_ready = rv;
+            if(rv & FSPOLL_ERR)ProcMountInfoConsumeFd((int)it->fd);
+        }else if(rv == 0){
+            it->last_ready = 0;
+        }
         return rise;
     }
     return rv;
@@ -50,7 +56,7 @@ short EpollReadyMask(void *inst){
     for(int i = 0;i < EP_MAX_WATCH;i ++){
         epitem_t *it = &ep->items[i];
         if(!it->used)continue;
-        short rv = ep_item_ready(it);
+        short rv = ep_item_ready(it, false);
         if(rv & FSPOLL_NVAL){
             it->used = false;
             if(ep->count)ep->count --;
@@ -151,7 +157,7 @@ int EpollWait(int epfd, kepoll_event_t *out, int maxevents, int64_t timeout_ms){
         for(int i = 0;i < EP_MAX_WATCH && n < maxevents;i ++){
             epitem_t *it = &ep->items[i];
             if(!it->used)continue;
-            short rv = ep_item_ready(it);
+            short rv = ep_item_ready(it, true);
             if(rv & FSPOLL_NVAL){
                 it->used = false;
                 if(ep->count)ep->count --;

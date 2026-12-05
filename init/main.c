@@ -66,12 +66,13 @@ void KernelStart(BootParam* boot_param){
 
 //用户态测试程序
 extern char msg_filedata[];
-extern char msg_exec_path0[],msg_exec_path1[],msg_exec_arg0[];
+extern char msg_exec_path0[],msg_exec_path1[],msg_exec_arg0[],msg_exec_arg1[];
 __attribute__((noinline, section(".text.user")))
 static void user_main(void) {
-    uintptr_t eargv[2];
+    uintptr_t eargv[3];
     eargv[0] = (uintptr_t)msg_exec_arg0;
-    eargv[1] = 0;
+    eargv[1] = (uintptr_t)msg_exec_arg1;
+    eargv[2] = 0;
     syscall(SYS_EXECVE,(uintptr_t)msg_exec_path0,(uintptr_t)eargv,0);
     syscall(SYS_EXECVE,(uintptr_t)msg_exec_path1,(uintptr_t)eargv,0);
     syscall(SYS_EXIT,-1,0,0);
@@ -81,6 +82,7 @@ __asm__(
     "msg_exec_path0: .asciz \"/sbin/init\"\n"
     "msg_exec_path1: .asciz \"/bin/init\"\n"
     "msg_exec_arg0: .asciz \"init\"\n"
+    "msg_exec_arg1: .asciz \"systemd.log_level=debug\"\n"
     ".popsection\n"
     "msg_filedata: .ascii \"user file data!\\n\"\n"
 );

@@ -137,7 +137,7 @@ static void kill_all_user_tasks(){
 }
 
 void SYSTEM_Shutdown(){
-	printk(PRINTK_INFO"The machine will shutdown!\n");
+	printk(PRINTK_INFO"The machine will shutdown!");
 	FsSync();//把块缓存里的脏页落盘
 	mdelay(100);
 	kill_all_user_tasks();//结束所有用户任务
@@ -151,7 +151,7 @@ void SYSTEM_Shutdown(){
 	outw(0x4004, 0x3400);
 	outw(0x600, 0x34);
 	sti();
-	printk(PRINTK_ERR"Shutdown failed!\n");
+	printk(PRINTK_ERR"Shutdown failed!");
 }
 __attribute__((ms_abi, target("no-sse")))
 static void uefi_reset_system(void){
@@ -162,7 +162,7 @@ void SYSTEM_Restart(){
 	struct acpi_table_fadt* fadt = SYSTEM_ACPI.fadt;
 	if(!fadt)return;
 	if(memcmp(fadt->header.signature,ACPI_SIG_FADT,4) != 0)return;
-	printk(PRINTK_INFO"The machine will reboot!\n");
+	printk(PRINTK_INFO"The machine will reboot!");
 	FsSync();//先把块缓存里的脏页落盘
 	mdelay(100);
 	kill_all_user_tasks();//结束所有用户任务
@@ -179,11 +179,11 @@ void SYSTEM_Restart(){
 	early_printk("ACPI reboot failed!Try to VM shutdown\n");
 	outb(0x64, 0xFE);
 	sti();
-	printk(PRINTK_ERR"Restart failed!\n");
+	printk(PRINTK_ERR"Restart failed!");
 }
 
 void SYSTEM_Halt(){
-	printk("The machine will halt!\n");
+	printk("The machine will halt!");
 	FsSync();//先把块缓存里的脏页落盘
 	kill_all_user_tasks();//结束所有用户任务
 	mdelay(500);

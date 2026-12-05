@@ -26,6 +26,11 @@
 #define SOCK_NONBLOCK  0x800
 #define SOCK_CLOEXEC   0x80000
 
+//recv/send标志
+#define MSG_PEEK    0x2
+#define MSG_TRUNC   0x20
+#define MSG_DONTWAIT 0x40
+
 //shutdown
 #define KSHUT_RD    0
 #define KSHUT_WR    1
@@ -84,12 +89,15 @@ typedef struct k_ucred {
 } k_ucred_t;
 
 int SockCreate(int family, int type, int proto);//创建socket,返回fd
+int SockFamily(int fd);//取socket的地址族
 int SockPair(int family, int type, int proto, long *fd0, long *fd1);//创建一对已连接的socket
 int SockBind(int fd, const char *path);//绑定路径名
 int SockIsNetlink(int fd);//该fd是否为netlink套接字
 int SockIsUnixBound(int fd);//该socket是否已绑定到unix路径
 int SockBindNetlink(int fd, uint32_t nl_pid, uint32_t nl_groups);//绑定netlink地址
 int SockGetNameNetlink(int fd, uint32_t *out_pid, uint32_t *out_groups);//取netlink本端地址
+void SockNetlinkUevent(const char *action, const char *devpath, const char *devname, uint32_t major, uint32_t minor, const char *devtype);//向netlink uevent组广播
+int64_t SockNetlinkSend(int fd, const char *buf, uint64_t len, uint32_t nl_groups, uint32_t nl_pid);//向netlink组广播或向pid单播
 int SockListen(int fd, int backlog);//开始监听
 int SockConnect(int fd, const char *path);//连接已监听路径
 int SockAccept(int fd);//从监听队列取一个连接
@@ -99,6 +107,7 @@ int SockSetOpt(int fd, int level, int optname, const void *val, int len);//设�
 int SockGetOpt(int fd, int level, int optname, void *val, int *len);//读取选项
 int64_t SockSend(int fd, const char *buf, uint64_t len);//发送
 int64_t SockRecv(int fd, char *buf, uint64_t len);//接收
+int64_t SockRecvPeek(int fd, char *buf, uint64_t len);//窥探下一条数据报,不取出
 int64_t SockSendTo(int fd, const char *buf, uint64_t len, const char *dst_path);//数据报发送到指定路径
 int64_t SockRecvFrom(int fd, char *buf, uint64_t len, char *from_path);//接收并回填来源路径
 int64_t SockSendMsg(int fd, const char *buf, uint64_t len, const char *ctl, uint64_t ctllen, const char *dst_path);//带控制消息发送

@@ -661,6 +661,7 @@ static int ext2_bitmap_alloc(ext2_sb_info_t *s, ext2_bmp_t *bmp, uint32_t bitmap
                              uint32_t max_bits, uint32_t *out){
     if(!bitmap_blk || !max_bits)return -EIO;
     if(bmp->blk != bitmap_blk){
+        if(bmp->dirty && bmp->blk)ext2_write_block(s, bmp->blk, bmp->buf);
         if(ext2_read_block(s, bitmap_blk, bmp->buf))return -EIO;
         bmp->blk   = bitmap_blk;
         bmp->dirty = false;
@@ -680,6 +681,7 @@ static int ext2_bitmap_alloc(ext2_sb_info_t *s, ext2_bmp_t *bmp, uint32_t bitmap
 static int ext2_bitmap_free(ext2_sb_info_t *s, ext2_bmp_t *bmp, uint32_t bitmap_blk, uint32_t bit){
     if(!bitmap_blk)return -EIO;
     if(bmp->blk != bitmap_blk){
+        if(bmp->dirty && bmp->blk)ext2_write_block(s, bmp->blk, bmp->buf);
         if(ext2_read_block(s, bitmap_blk, bmp->buf))return -EIO;
         bmp->blk   = bitmap_blk;
         bmp->dirty = false;

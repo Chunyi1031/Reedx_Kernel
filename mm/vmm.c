@@ -761,7 +761,7 @@ uintptr_t vmm_find_gap(mm_struct *mm, uintptr_t hint, uint64_t bytes){
             break;
         }
         if(!hit)return start;//这里是空洞
-        start = (hit->vm_end + PAGE_MASK) & PAGE_MASK;//跳过该映射继续找
+        start = (hit->vm_end + PAGE_SIZE - 1) & PAGE_MASK;//跳过该映射继续找
     }
     return 0;
 }

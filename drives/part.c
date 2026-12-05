@@ -10,6 +10,11 @@
 #include <drives/blkdev.h>
 #include <print.h>
 #include <crc.h>
+#include <fs.h>
+#include <vfs.h>
+#include <kstring.h>
+#include <syscalls.h>
+#include <drives/cdev.h>
 
 #define GPT_ENTRIES_MAX_BYTES 16384U //128项x128字节
 #define MBR_EBR_CHAIN_MAX     64     //扩展分区链长上限
@@ -323,6 +328,14 @@ int BlkPartScanAll(void){
         bdev_t *bd = BlkBdevAt(i);
         if(bd->bd_part_type == PART_WHOLE && bd->bd_disk && bd->bd_disk->gd_nr_parts > 0)continue;
         probe_fs(bd);
+    }
+    //把块设备节点注册进devtmpfs
+    for(int i = 0;i < BlkBdevCount();i ++){
+        bdev_t *bd = BlkBdevAt(i);
+        if(!bd)continue;
+        char path[NAMELEN_MAX + 1];//devfs内路径
+        sprintf(path, "/%s", bd->bd_name);
+        DevFsRegister(path, (uint16_t)(S_IFBLK | 0660), MKDEV(bd->bd_major, bd->bd_minor), NULL);
     }
     return disks;
 }

@@ -56,11 +56,12 @@ static int walk(const char *path, const struct path *root, const struct path *ro
         const char *q = p;
         while(*q == '/')q ++;
         if(to_parent && *q == 0){
-            while(cur->d_mounted){
-                struct vfsmount *sm = cur->d_mounted;
+            struct vfsmount *sm = VfsPickMount(cur);
+            while(sm && sm->mnt_root != cur){
                 dput(cur);
                 mnt = sm;
                 cur = dget(sm->mnt_root);
+                sm = VfsPickMount(cur);
             }
             if(last_name && namesz > 0){
                 int i = 0;
@@ -80,12 +81,15 @@ static int walk(const char *path, const struct path *root, const struct path *ro
         }
 
         //跨过挂载点
-        while(cur->d_mounted){
-            struct vfsmount *sm = cur->d_mounted;
-            dput(cur);
-            cur = dget(sm->mnt_root);
-            mnt = sm;
-            if(!cur)return -ENOENT;
+        {
+            struct vfsmount *sm = VfsPickMount(cur);
+            while(sm && sm->mnt_root != cur){
+                dput(cur);
+                cur = dget(sm->mnt_root);
+                mnt = sm;
+                if(!cur)return -ENOENT;
+                sm = VfsPickMount(cur);
+            }
         }
         if(!cur->d_inode){ dput(cur); return -ENOENT; }
         if((cur->d_inode->i_mode & S_IFMT) != S_IFDIR){ dput(cur); return -ENOTDIR; }
@@ -190,12 +194,15 @@ int path_lookup(const char *path, const struct path *root, unsigned flags, struc
         return -ENOENT;
     }
     //末段正好是个挂载点,穿到被挂载文件系统的根
-    while(out->dentry->d_mounted){
-        struct vfsmount *sm = out->dentry->d_mounted;
-        dput(out->dentry);
-        out->mnt = sm;
-        out->dentry = dget(sm->mnt_root);
-        if(!out->dentry)return -ENOENT;
+    {
+        struct vfsmount *sm = VfsPickMount(out->dentry);
+        while(sm && sm->mnt_root != out->dentry){
+            dput(out->dentry);
+            out->mnt = sm;
+            out->dentry = dget(sm->mnt_root);
+            if(!out->dentry)return -ENOENT;
+            sm = VfsPickMount(out->dentry);
+        }
     }
     //如果LOOKUP_DIRECTORY被设置，但解析结果不是目录，返回-ENOTDIR
     if((flags & LOOKUP_DIRECTORY) && ((out->dentry->d_inode->i_mode & S_IFMT) != S_IFDIR)){

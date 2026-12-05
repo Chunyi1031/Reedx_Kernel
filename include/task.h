@@ -84,6 +84,8 @@ typedef struct task_struct {
     uint64_t            wake_up_ticks;//msleep超时tick
     fpu_area_t          fpu;        //FXSAVE区
     struct path fs_cwd;             //当前工作目录
+    struct path fs_root;            //根目录
+    struct mnt_namespace *fs_mntns; //挂载命名空间
     fs_file_t           files[MAX_FD];//文件描述符表(0/1/2保留stdin/out/err)
 } task_struct;
 

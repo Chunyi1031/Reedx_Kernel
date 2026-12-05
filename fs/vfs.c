@@ -14,6 +14,8 @@
 #include <mm/pagecache.h>
 #include <drives/bcache.h>
 #include <drives/cdev.h>
+#include <drives/disk.h>
+#include <drives/blkdev.h>
 #include <vfs.h>
 #include <inotify.h>
 
@@ -51,9 +53,28 @@ static const struct path *cwd_path(void){
 
 //解析起点
 static const struct path *lookup_root(const char *path){
-    if(path && path[0] == '/')return VfsRoot();
+    if(path && path[0] == '/'){
+        if(current_task && current_task->fs_root.dentry)return &current_task->fs_root;
+        return VfsRoot();
+    }
     const struct path *c = cwd_path();
     return c ? c : VfsRoot();
+}
+
+//改变进程根目录
+int FsChroot(const char *path){
+    if(!current_task || !path)return -ENOENT;
+    uint64_t lk;
+    spin_lock_irqsave(&g_fs_lock, lk);
+    struct path p;
+    int r = path_lookup(path, lookup_root(path), LOOKUP_DIRECTORY, &p);
+    if(r == 0){
+        struct dentry *old = current_task->fs_root.dentry;
+        current_task->fs_root = p;
+        if(old)dput(old);
+    }
+    spin_unlock_irqrestore(&g_fs_lock, lk);
+    return r;
 }
 
 //切换工作目录
@@ -70,6 +91,21 @@ int FsChdir(const char *path){
     }
     spin_unlock_irqrestore(&g_fs_lock, lk);
     return r;
+}
+
+//按已打开的目录fd切换工作目录
+int FsFchdir(fs_file_t *f){
+    if(!current_task || !f || !f->used)return -EBADF;
+    if(!f->dentry || !f->dentry->d_inode)return -EBADF;
+    if((f->dentry->d_inode->i_mode & S_IFMT) != S_IFDIR)return -ENOTDIR;
+    uint64_t lk;
+    spin_lock_irqsave(&g_fs_lock, lk);
+    struct dentry *old = current_task->fs_cwd.dentry;
+    current_task->fs_cwd.dentry = dget(f->dentry);
+    current_task->fs_cwd.mnt = f->mnt;
+    if(old)dput(old);
+    spin_unlock_irqrestore(&g_fs_lock, lk);
+    return 0;
 }
 
 //取当前工作目录的绝对路径(返回字符串长度, 不含结尾 NUL)
@@ -100,6 +136,15 @@ int FsRealPath(const char *path, char *out, int size){
 static struct dentry *dir_lookup(struct dentry *dir, const char *name){
     if(!dir || !dir->d_inode || !name || !*name)return NULL;
     if((dir->d_inode->i_mode & S_IFMT) != S_IFDIR)return NULL;
+    //去掉尾部的斜杠
+    char buf[NAMELEN_MAX + 1];
+    size_t len = 0;
+    while(name[len] && len < NAMELEN_MAX)len++;
+    while(len > 0 && name[len - 1] == '/')len--;
+    if(len == 0)return NULL;
+    memcpy(buf, name, len);
+    buf[len] = 0;
+    name = buf;
     if(name[0] == '.' && name[1] == 0)return dget(dir);
     if(name[0] == '.' && name[1] == '.' && name[2] == 0)return dget(dir->d_parent ? dir->d_parent : dir);
     struct dentry *d = d_lookup(dir, name);
@@ -237,6 +282,8 @@ static int open_check(struct inode *ino, int flags){
     return 0;
 }
 
+static const struct file_operations g_path_fops;//O_PATH打开时的空操作集,不绑定具体驱动
+
 //把dentry变成打开文件描述
 static int file_bind(fs_file_t *out, struct dentry *d, struct vfsmount *mnt, int flags){
     struct inode *ino = d->d_inode;
@@ -251,6 +298,7 @@ static int file_bind(fs_file_t *out, struct dentry *d, struct vfsmount *mnt, int
     if(!file){ dput(d); return -ENOMEM; }
     file->f_inode = ino;
     file->f_op = FileOpsOf(ino);
+    if((flags & O_PATH) && !file->f_op)file->f_op = &g_path_fops;//O_PATH只取路径引用,不绑定字符设备驱动
     if(!file->f_op && (ino->i_mode & S_IFMT) == S_IFCHR){
         FilePut(file);
         dput(d);
@@ -280,8 +328,7 @@ static int open_dentry(struct dentry *d, struct vfsmount *mnt, int flags, fs_fil
     int r = open_check(d->d_inode, flags);
     if(r){ dput(d); return r; }
     //O_TRUNC: 打开时把文件截成 0
-    if((flags & O_TRUNC) && (flags & O_ACCMODE) != O_RDONLY &&
-       (d->d_inode->i_mode & S_IFMT) == S_IFREG){
+    if((flags & O_TRUNC) && !(flags & O_PATH) && (flags & O_ACCMODE) != O_RDONLY && (d->d_inode->i_mode & S_IFMT) == S_IFREG){
         struct inode *ino = d->d_inode;
         if(ino->i_op && ino->i_op->setattr){
             struct iattr ia;
@@ -632,6 +679,33 @@ int FsMkdirAt(struct dentry *dir, const char *name, int mode){
     return r;
 }
 
+//在目录dentry下建设备节点/FIFO/Socket
+int FsMknodAt(struct dentry *dir, const char *name, uint16_t mode, uint32_t rdev){
+    if(!dir || !name || !*name)return -EINVAL;
+    uint64_t lk;
+    spin_lock_irqsave(&g_fs_lock, lk);
+    int r;
+    struct inode *din = dir->d_inode;
+    if(!din || (din->i_mode & S_IFMT) != S_IFDIR){
+        r = -ENOTDIR;
+    }else if(!din->i_op || !din->i_op->mknod){
+        r = -EPERM;
+    }else{
+        r = InodePermission(din, MAY_WRITE | MAY_EXEC);
+        if(r == 0){
+            struct dentry *d = dir_lookup(dir, name);
+            if(!d)r = -ENOMEM;
+            else{
+                r = d->d_inode ? -EEXIST : din->i_op->mknod(din, d, mode, rdev);
+                dput(d);
+            }
+        }
+    }
+    spin_unlock_irqrestore(&g_fs_lock, lk);
+    if(r == 0)notify_at(dir, name, IN_CREATE);
+    return r;
+}
+
 int FsUnlink(const char *path, int isdir){
     const struct path *root = lookup_root(path);
     if(!root)return -ENOENT;
@@ -877,6 +951,56 @@ int FsMknodSocket(const char *path){
     return r;
 }
 
+//把设备上的FAT32分区挂到target目录上
+int FsMountVfat(const char *source, const char *target){
+    if(!source || !target)return -EINVAL;
+    stat_t st;
+    int sr = FsStat(source, &st);
+    if(sr)return sr;
+    if((st.st_mode & S_IFMT) != S_IFBLK)return -ENODEV;
+    uint32_t maj = MAJOR(st.st_rdev);
+    uint32_t min = MINOR(st.st_rdev);
+    bdev_t *bd = NULL;
+    int n = BlkBdevCount();
+    for(int i = 0;i < n;i ++){
+        bdev_t *b = BlkBdevAt(i);
+        if(b && b->bd_major == maj && b->bd_minor == min){ bd = b; break; }
+    }
+    if(!bd)return -ENODEV;
+    disk_info_t di;
+    memset(&di, 0, sizeof(di));
+    di.partition_start_lba = bd->bd_start;
+    di.partition_size_lba  = bd->bd_nr_sectors;
+    if(fat32_mount(&di) != 0)return -EINVAL;
+    const struct path *root = lookup_root(target);
+    if(!root)return -ENOENT;
+    uint64_t lk;
+    spin_lock_irqsave(&g_fs_lock, lk);
+    struct path p;
+    int r = path_lookup(target, root, LOOKUP_DIRECTORY, &p);
+    if(r == 0){
+        struct super_block *sb = SuperAlloc("vfat", 0x4D44, FatVfsInodeSize(), FatVfsSuperOps());
+        if(!sb)r = -ENOMEM;
+        else{
+            struct dentry *rd = FatVfsFillSuper(sb);
+            if(!rd){ SuperFree(sb); r = -ENOMEM; }
+            else{
+                struct vfsmount *m = VfsKernMount(sb, rd, 0);
+                if(!m){ SuperFree(sb); r = -ENOMEM; }
+                else{
+                    r = VfsAttachMount(p.mnt, p.dentry, m);
+                    if(r)VfsDetachMount(m);
+                    else VfsMountSeqBump();
+                }
+            }
+        }
+        dput(p.dentry);
+    }
+    spin_unlock_irqrestore(&g_fs_lock, lk);
+    if(r)printk(PRINTK_WARNING"vfs: mount vfat '%s' on '%s' failed %d", source, target, r);
+    return r;
+}
+
 //把type类型的文件系统挂到target目录上
 int FsMount(const char *type, const char *target){
     if(!type || !target)return -EINVAL;
@@ -907,7 +1031,7 @@ int FsMountExt2(const char *target){
     //解析目标路径拿到挂载点dentry
     struct path p;
     int r = path_lookup(target, root, LOOKUP_DIRECTORY, &p);
-    //在该目录上建立 ext2 超级块并挂上去
+    //在该目录上建立ext2超级块并挂上去
     if(r == 0){
         r = Ext2MountAt(p.mnt, p.dentry);
         dput(p.dentry);
@@ -939,12 +1063,123 @@ int FsUmount(const char *target){
         return -ENOENT;
     }
     //卸载
-    struct vfsmount *m = d->d_mounted;
+    struct vfsmount *m = VfsPickMount(d);
     if(!m)r = -EINVAL;
     else r = VfsDetachMount(m);
     dput(d);
     spin_unlock_irqrestore(&g_fs_lock, lk);
     return r;
+}
+
+//把源挂载下的子挂载一并绑到新挂载下
+static void bind_submounts_locked(struct vfsmount *sm, struct vfsmount *nm){
+    struct sub_bind { struct vfsmount *src; struct vfsmount *dst; int depth; };
+    struct sub_bind rec[24];
+    int n = 0;
+    uint32_t ns = MntNsCurrentId();
+    struct list_node *head = VfsMountList();
+    for(struct list_node *it = head->next; it != head && n < 24; it = it->next){
+        struct vfsmount *cm = (struct vfsmount*)((uintptr_t)it - __builtin_offsetof(struct vfsmount, mnt_list));
+        if(cm == sm || !cm->mnt_mountpoint)continue;
+        if(cm->mnt_ns != 0 && cm->mnt_ns != ns)continue;
+        int depth = 0;
+        struct vfsmount *p = cm->mnt_parent;
+        while(p && p != sm && depth < 24){ p = p->mnt_parent; depth ++; }
+        if(p != sm)continue;
+        rec[n].src = cm;
+        rec[n].dst = NULL;
+        rec[n].depth = depth + 1;
+        n ++;
+    }
+    //从浅到深逐个建绑定
+    for(int pass = 0; pass < 24; pass ++){
+        _Bool progress = false;
+        for(int i = 0; i < n; i ++){
+            if(rec[i].dst)continue;
+            struct vfsmount *parent = NULL;
+            if(rec[i].depth == 1){
+                parent = nm;
+            }else{
+                for(int j = 0; j < n; j ++)
+                    if(rec[j].dst && rec[j].src == rec[i].src->mnt_parent){ parent = rec[j].dst; break; }
+            }
+            if(!parent)continue;
+            struct vfsmount *b = VfsKernMount(rec[i].src->mnt_sb, dget(rec[i].src->mnt_root), 0);
+            if(!b)continue;
+            if(VfsAttachMount(parent, rec[i].src->mnt_mountpoint, b)){ VfsDetachMount(b); continue; }
+            rec[i].dst = b;
+            progress = true;
+        }
+        if(!progress)break;
+    }
+    VfsMountSeqBump();
+}
+
+//把src解析出的对象绑定到目标挂载的挂载点dentry上
+static int bind_mount_locked(const char *src, struct vfsmount *tm, struct dentry *td, int recursive){
+    const struct path *sroot = lookup_root(src);
+    if(!sroot)return -ENOENT;
+    struct path sp;
+    int r = path_lookup(src, sroot, 0, &sp);
+    if(r != 0)return r;
+    //同一源已绑在该挂载点顶层，视为已绑好
+    struct vfsmount *vm = VfsPickMount(td);
+    if(vm && vm->mnt_root == sp.dentry){
+        r = 0;
+    }else{
+        //挂载点上已有别的挂载时直接叠加
+        struct vfsmount *b = VfsKernMount(sp.mnt->mnt_sb, dget(sp.dentry), 0);
+        if(!b)r = -ENOMEM;
+        else{
+            r = VfsAttachMount(tm, td, b);
+            if(r)VfsDetachMount(b);
+            else{
+                VfsMountSeqBump();
+                if(recursive)bind_submounts_locked(sp.mnt, b);
+            }
+        }
+    }
+    dput(sp.dentry);
+    return r;
+}
+
+//把src绑定挂载到已解析的目标挂载点上
+int FsBindMountAt(const char *src, struct vfsmount *tm, struct dentry *td, int recursive){
+    if(!src || !tm || !td || !td->d_inode)return -EINVAL;
+    uint64_t lk;
+    spin_lock_irqsave(&g_fs_lock, lk);
+    int r = bind_mount_locked(src, tm, td, recursive);
+    spin_unlock_irqrestore(&g_fs_lock, lk);
+    return r;
+}
+
+//把src绑定挂载到dst路径上
+int FsBindMount(const char *src, const char *dst, int recursive){
+    if(!src || !dst)return -EINVAL;
+    const struct path *droot = lookup_root(dst);
+    if(!droot)return -ENOENT;
+    uint64_t lk;
+    spin_lock_irqsave(&g_fs_lock, lk);
+    struct path dp;
+    int r = path_lookup(dst, droot, 0, &dp);
+    if(r == 0){
+        r = bind_mount_locked(src, dp.mnt, dp.dentry, recursive);
+        dput(dp.dentry);
+    }
+    spin_unlock_irqrestore(&g_fs_lock, lk);
+    return r;
+}
+
+//命名空间引用归零时回收它的全部挂载(在全局锁内, 从后往前先卸子挂载)
+void FsMountNsPrune(struct mnt_namespace *ns){
+    if(!ns)return;
+    uint64_t lk;
+    spin_lock_irqsave(&g_fs_lock, lk);
+    while(ns->mounts.next != &ns->mounts){
+        struct vfsmount *m = (struct vfsmount*)((uintptr_t)ns->mounts.prev - __builtin_offsetof(struct vfsmount, mnt_ns_node));
+        if(VfsDetachMount(m))break;
+    }
+    spin_unlock_irqrestore(&g_fs_lock, lk);
 }
 
 //让一个挂载点的文件系统把脏元数据写进块缓存
@@ -972,7 +1207,7 @@ int FsSync(void){
 //inode转stat
 static void inode_to_stat(struct inode *i, struct stat *st){
     memset(st, 0, sizeof(*st));
-    st->st_dev      = 1;
+    st->st_dev      = (i->i_sb && i->i_sb->s_dev) ? (uint64_t)(uint32_t)i->i_sb->s_dev : 1;
     st->st_ino      = i->i_ino;
     st->st_nlink    = i->i_nlink ? i->i_nlink : 1;
     st->st_mode     = (i->i_sb && i->i_sb->s_mode_policy) ? i->i_sb->s_mode_policy(i) : i->i_mode;
@@ -1023,6 +1258,21 @@ int FsStatFs(const char *path, kstatfs_t *st){
     return r;
 }
 
+//按路径取所在挂载的mnt_id
+int FsStatMntId(const char *path, uint32_t *out_mnt_id){
+    if(!path || !out_mnt_id)return -EINVAL;
+    uint64_t lk;
+    spin_lock_irqsave(&g_fs_lock, lk);
+    struct path p;
+    int r = lookup_path(path, &p);
+    if(r == 0){
+        *out_mnt_id = p.mnt ? p.mnt->mnt_id : 0;
+        dput(p.dentry);
+    }
+    spin_unlock_irqrestore(&g_fs_lock, lk);
+    return r;
+}
+
 int FsStat(const char *path, struct stat *st){
     uint64_t lk;
     spin_lock_irqsave(&g_fs_lock, lk);
@@ -1067,10 +1317,19 @@ int FsStatAt(struct dentry *dir, const char *name, struct stat *st){
         struct dentry *d = dir_lookup(dir, name);
         if(d){
             if(d->d_inode){
-                inode_to_stat(d->d_inode, st);
-                r = 0;
+                for(;;){
+                    struct vfsmount *sm = VfsPickMount(d);
+                    if(!sm || sm->mnt_root == d)break;
+                    dput(d);
+                    d = dget(sm->mnt_root);
+                    if(!d)break;
+                }
+                if(d && d->d_inode){
+                    inode_to_stat(d->d_inode, st);
+                    r = 0;
+                }
             }
-            dput(d);
+            if(d)dput(d);
         }
     }
     spin_unlock_irqrestore(&g_fs_lock, lk);

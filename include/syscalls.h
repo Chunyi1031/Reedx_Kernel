@@ -77,6 +77,7 @@
 #define SYS_FTRUNCATE               77
 #define SYS_GETCWD                  79
 #define SYS_CHDIR                   80
+#define SYS_FCHDIR                  81
 #define SYS_RENAME                  82
 #define SYS_MKDIR                   83
 #define SYS_RMDIR                   84
@@ -121,6 +122,7 @@
 #define SYS_RT_SIGTIMEDWAIT         128
 #define SYS_SIGALTSTACK             131
 #define SYS_MKNOD                   133
+#define SYS_PERSONALITY             135
 #define SYS_STATFS                  137
 #define SYS_FSTATFS                 138
 #define SYS_GETPRIORITY             140
@@ -131,6 +133,7 @@
 #define SYS_PRCTL                   157
 #define SYS_ARCH_PRCTL              158
 #define SYS_SETRLIMIT               160
+#define SYS_CHROOT                  161
 #define SYS_SYNC                    162
 #define SYS_SETTIMEOFDAY            164
 #define SYS_MOUNT                   165
@@ -218,6 +221,7 @@
 #define SYS_OPENAT2                 437
 #define SYS_FACCESSAT2              439
 #define SYS_EPOLL_PWAIT2            441
+#define SYS_MOUNT_SETATTR           442
 #define SYS_FCHMODAT2               452
 
 #define LOCK_SH                     1
@@ -250,6 +254,8 @@
 #define O_APPEND    0x400   //每次写入追加到文件末尾
 #define O_NONBLOCK  0x800   //非阻塞
 #define O_DIRECTORY 0x10000 //要求路径必须是一个目录
+#define O_NOFOLLOW  0x20000 //不跟随末段符号链接
+#define O_PATH      0x200000//只取路径引用,不做实际打开
 #define O_TMPFILE   (0x400000 | O_DIRECTORY)//匿名临时文件
 #define O_CLOEXEC   0x80000 //exec时关闭
 
@@ -529,6 +535,7 @@ typedef struct statx {
 #define STATX_BLOCKS      0x0400
 #define STATX_BASIC_STATS 0x07FF
 #define STATX_BTIME       0x0800
+#define STATX_MNT_ID      0x1000
 
 extern void syscall_entry(void);//汇编入口（kernel/asm/syscall.S）
 

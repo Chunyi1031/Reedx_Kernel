@@ -20,6 +20,7 @@
 #include <mm/pgtables.h>
 #include <anon.h>
 #include <pipe.h>
+#include <socket.h>
 
 #define EXEC_STACK_PAGES  2048     //用户栈大小(8MB)
 #define EXEC_STACK_PREFAULT_PAGES 128  //栈顶
@@ -633,5 +634,6 @@ long sys_execveat(long dirfd, long path, long argv, long envp, long flags, long 
         if(k >= (int)sizeof(kpath))return -ENAMETOOLONG;
         for(int i = 0;i <= k;i ++)kpath[i] = full[i];
     }
-    return exec_common(kpath, argv, envp);
+    long ea = exec_common(kpath, argv, envp);
+    return ea;
 }

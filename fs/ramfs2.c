@@ -198,6 +198,16 @@ static int ramfs_mkdir(struct inode *dir, struct dentry *dentry, uint16_t mode){
     return ramfs_create_common(dir, dentry, (uint16_t)(S_IFDIR | (mode & 07777)));
 }
 
+//建设备节点/FIFO/Socket
+static int ramfs_mknod(struct inode *dir, struct dentry *dentry, uint16_t mode, uint64_t rdev){
+    uint16_t fmt = (uint16_t)(mode & S_IFMT);
+    if(fmt == S_IFDIR)return -EPERM;
+    if(fmt == 0)fmt = S_IFREG;
+    int r = ramfs_create_common(dir, dentry, (uint16_t)(fmt | (mode & 07777)));
+    if(r == 0 && dentry->d_inode)dentry->d_inode->i_rdev = rdev;
+    return r;
+}
+
 //目录是否为空(只剩 "." 与 "..", 它们不在 children 链里)
 static int ramfs_dir_empty(struct inode *dir){
     ramfs_inode_info_t *ri = RAMFS_INFO(dir);
@@ -323,6 +333,7 @@ static const struct inode_operations g_ramfs_iops = {
     .lookup   = ramfs_lookup,
     .create   = ramfs_create,
     .mkdir    = ramfs_mkdir,
+    .mknod    = ramfs_mknod,
     .unlink   = ramfs_unlink,
     .rmdir    = ramfs_rmdir,
     .symlink  = ramfs_symlink,

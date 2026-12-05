@@ -15,6 +15,7 @@
 #include <mm/pmm.h>
 #include <drives/tty.h>
 #include <drives/cdev.h>
+#include <drives/blkdev.h>
 #include <drives/ps2kbd.h>
 #include <idt.h>
 #include <fork.h>
@@ -22,6 +23,7 @@
 #include <vfs.h>
 #include <futex.h>
 #include <pipe.h>
+#include <kstring.h>
 #include <poll.h>
 #include <anon.h>
 #include <inotify.h>
@@ -591,6 +593,7 @@ static long sys_memfd_create(long name, long flags, long a3, long a4, long a5, l
  */
 #define MS_MOUNT_REMOUNT 32
 #define MS_MOUNT_BIND    4096
+#define MS_MOUNT_REC     16384
 
 /*
  * int mount(const char *source, const char *target, const char *filesystemtype,
@@ -627,17 +630,41 @@ static int procfd_target(const char *path, int *out){
 }
 
 static long sys_mount(long source, long target, long fstype, long flags, long data, long a6){
-    (void)source; (void)data; (void)a6;
+    (void)data; (void)a6;
     if(!current_task)return -EPERM;
     if(!target)return -EFAULT;
-    char ktarget[256],ktype[64];
+    char ktarget[256],ksource[256],ktype[64];
     if(strncpy_from_user(ktarget, (void*)target, 256) < 0)return -EFAULT;
+    ksource[0] = 0;
+    if(source){
+        if(strncpy_from_user(ksource, (void*)source, 256) < 0)return -EFAULT;
+    }
     ktype[0] = 0;
-    if(!fstype || strncpy_from_user(ktype, (void*)fstype, 64) < 0){
+    if(fstype && strncpy_from_user(ktype, (void*)fstype, 64) < 0){
         ktype[0] = 0;
-    }    //remount/bind 这类操作我们不做真实搬挂, 但仍算挂载表发生变化
-    if(flags & (MS_MOUNT_REMOUNT | MS_MOUNT_BIND)){ VfsMountSeqBump(); return 0; }
-    if(!ktype[0]){ VfsMountSeqBump(); return 0; }
+    }
+    if((flags & MS_MOUNT_BIND) && !(flags & MS_MOUNT_REMOUNT)){
+        if(!ksource[0]){ VfsMountSeqBump(); return 0; }
+        int nfd = -1;
+        long br;
+        if(procfd_target(ktarget, &nfd) == 0){
+            if(nfd < 0 || nfd >= MAX_FD || !current_task->files[nfd].used)return -EBADF;
+            struct dentry *d = current_task->files[nfd].dentry;
+            struct vfsmount *m = current_task->files[nfd].mnt;
+            br = (!d || !m) ? -EBADF : FsBindMountAt(ksource, m, d, 0);
+        }else{
+            br = FsBindMount(ksource, ktarget, 0);
+        }
+        return br;
+    }
+    if(flags & MS_MOUNT_REMOUNT){ VfsMountSeqBump(); return 0; }//重挂载只改标志, 挂载表结构不变
+    if(!ktype[0]){ VfsMountSeqBump(); return 0; }//MS_SLAVE/MS_MOVE 等传播操作保持成功
+    if(strcmp(ktype, "vfat") == 0 || strcmp(ktype, "msdos") == 0 || strcmp(ktype, "fat") == 0){
+        if(!ksource[0])return -EINVAL;
+        long vr = FsMountVfat(ksource, ktarget);
+        if(vr == 0)PollWakeAll();//唤醒等待挂载表变化的epoll
+        return vr;
+    }
     if(strcmp(ktype, "ext2") == 0){ VfsMountSeqBump(); return 0; }
     int nfd = -1;
     if(procfd_target(ktarget, &nfd) == 0){
@@ -647,9 +674,12 @@ static long sys_mount(long source, long target, long fstype, long flags, long da
         if(!d || !m)return -EBADF;
         int mr = VfsMountNew(m, d, ktype);
         if(mr)printk(PRINTK_WARNING"vfs: mount '%s' on fd %d failed %d", ktype, nfd, mr);
+        else PollWakeAll();//唤醒等待挂载表变化的epoll
         return mr;
     }
-    return FsMount(ktype, ktarget);
+    long fr = FsMount(ktype, ktarget);
+    if(fr == 0)PollWakeAll();//唤醒等待挂载表变化的epoll
+    return fr;
 }
 
 /*
@@ -670,7 +700,18 @@ static long sys_umount2(long target, long flags, long a3, long a4, long a5, long
 	if(!target)return -EFAULT;
 	char ktarget[256];
 	if(strncpy_from_user(ktarget, (void*)target, 256) < 0)return -EFAULT;
-	return FsUmount(ktarget);
+    long r = FsUmount(ktarget);
+    if(r == 0)PollWakeAll();//唤醒等待挂载表变化的 epoll
+    return r;
+}
+
+/*
+ * int mount_setattr(int dirfd, const char *path, unsigned int flags, struct mount_attr *attr, size_t size)
+ */
+static long sys_mount_setattr(long dirfd, long path, long flags, long attr, long size, long a6){
+	(void)dirfd; (void)path; (void)flags; (void)attr; (void)size; (void)a6;
+	if(!current_task)return -EPERM;
+	return 0;
 }
 
 /*
@@ -681,7 +722,8 @@ static long sys_mkdir(long path, long mode, long unused, long a4, long a5, long 
 	if(!current_task)return -ENOENT;
 	char kpath[256];
 	if(strncpy_from_user(kpath, (void*)path, 256) < 0)return -EFAULT;
-	return FsMkdir(kpath, (int)mode);
+	long mr = FsMkdir(kpath, (int)mode);
+	return mr;
 }
 
 /*
@@ -861,15 +903,22 @@ static long at_full_path(long dirfd, const char *kpath, char *out, int outsz);//
  * 按fd相对路径修改权限位
  */
 static long sys_fchmodat(long dirfd, long path, long mode, long flags, long a5, long a6){
-	(void)flags; (void)a5; (void)a6;
+	(void)a5; (void)a6;
 	if(!current_task)return -EPERM;
 	if(!path)return -EFAULT;
 	char kpath[256];
 	if(strncpy_from_user(kpath,(void*)path, 256) < 0)return -EFAULT;
-	char full[256];
-	if(at_full_path(dirfd, kpath, full, (int)sizeof(full)) == 0)
-		return FsChmod(full, (uint16_t)((long)mode & 07777));
-	return FsChmod(kpath, (uint16_t)((long)mode & 07777));
+	long r;
+	if((flags & AT_EMPTY_PATH) && !kpath[0])
+		r = FsChmodFd((int)dirfd, (uint16_t)((long)mode & 07777));
+	else{
+		char full[256];
+		if(at_full_path(dirfd, kpath, full, (int)sizeof(full)) == 0)
+			r = FsChmod(full, (uint16_t)((long)mode & 07777));
+		else
+			r = FsChmod(kpath, (uint16_t)((long)mode & 07777));
+	}
+	return r;
 }
 
 static long do_chown(const char *path, long uid, long gid, int follow){
@@ -922,16 +971,24 @@ static long sys_fchownat(long dirfd, long path, long uid, long gid, long flags, 
 	if(!path)return -EFAULT;
 	char kpath[256];
 	if(strncpy_from_user(kpath, (void*)path, 256) < 0)return -EFAULT;
-	int follow = ((long)flags & AT_SYMLINK_NOFOLLOW) ? 0 : 1;
-	char full[256];
-	if(at_full_path(dirfd, kpath, full, (int)sizeof(full)) == 0)return do_chown(full, uid, gid, follow);
-	return do_chown(kpath, uid, gid, follow);
+	long r;
+	if((flags & AT_EMPTY_PATH) && !kpath[0]){
+		r = FsChownFd((int)dirfd, (uint32_t)uid, (uint32_t)gid);
+	}else{
+		int follow = ((long)flags & AT_SYMLINK_NOFOLLOW) ? 0 : 1;
+		char full[256];
+		if(at_full_path(dirfd, kpath, full, (int)sizeof(full)) == 0)r = do_chown(full, uid, gid, follow);
+		else r = do_chown(kpath, uid, gid, follow);
+	}
+	return r;
 }
 
 /*
  * int mknod(const char *path, mode_t mode, dev_t dev) / mknodat
  * 建设备节点
  */
+static long at_split(long dirfd, const char *kpath, struct dentry **dir, char *name, int namesz);
+
 static long sys_mknod(long path, long mode, long dev, long a4, long a5, long a6){
 	(void)a4; (void)a5; (void)a6;
 	if(!current_task)return -EPERM;
@@ -949,11 +1006,12 @@ static long sys_mknodat(long dirfd, long path, long mode, long dev, long a5, lon
 	if(!path)return -EFAULT;
 	char kpath[256];
 	if(strncpy_from_user(kpath, (void*)path, 256) < 0)return -EFAULT;
-	//fd 相对路径先拼成完整路径, 拼不出来就按当前目录解析
-	char full[256];
-	if(at_full_path(dirfd, kpath, full, (int)sizeof(full)) == 0)
-		return FsMknod(full, (uint16_t)mode, (uint32_t)dev);
-	return FsMknod(kpath, (uint16_t)mode, (uint32_t)dev);
+	struct dentry *dir = NULL;
+	char name[MAX_NAME];
+	long r = at_split(dirfd, kpath, &dir, name, MAX_NAME);
+	if(r < 0 && r != -ENOSYS)return r;
+	if(r == -ENOSYS)return FsMknod(kpath, (uint16_t)mode, (uint32_t)dev);
+	return FsMknodAt(dir, name, (uint16_t)mode, (uint32_t)dev);
 }
 
 /*
@@ -1017,13 +1075,16 @@ static long at_read_path_allow_empty(long path, char *kbuf, int bufsz){
 }
 static long at_split(long dirfd, const char *kpath, struct dentry **dir, char *name, int namesz){
 	if((int)dirfd == AT_FDCWD || kpath[0] == '/')return -ENOSYS;
-	for(const char *p = kpath; *p; p++)if(*p == '/')return -ENOSYS;//多级相对名无法从fd精确拼接
+	//去掉尾部斜杠
+	int len = (int)strlen(kpath);
+	while(len > 1 && kpath[len - 1] == '/')len--;
+	if(len <= 0 || len >= namesz)return -ENOSYS;
+	for(int j = 0; j < len; j++)if(kpath[j] == '/')return -ENOSYS;//多级相对名无法从fd精确拼接
 	if(!current_task || dirfd < 0 || dirfd >= MAX_FD || !current_task->files[dirfd].used)return -EBADF;
 	struct dentry *d = FsDirOfFd((int)dirfd);
 	if(!d)return -ENOTDIR;
-	int i = 0;
-	for(; kpath[i] && i < namesz - 1; i++)name[i] = kpath[i];
-	name[i] = '\0';
+	memcpy(name, kpath, (size_t)len);
+	name[len] = '\0';
 	*dir = d;
 	return 0;
 }
@@ -1035,7 +1096,7 @@ static long at_full_path(long dirfd, const char *kpath, char *out, int outsz){
 	if(!d)return -ENOTDIR;
 	struct path p;
 	p.dentry = d;
-	p.mnt = NULL;
+	p.mnt = current_task->files[dirfd].mnt;
 	int n = d_path(&p, out, outsz);
 	if(n < 0)return n;
 	int len = (int)strlen(kpath);
@@ -1089,7 +1150,8 @@ static long sys_mkdirat(long dirfd, long path, long mode, long a4, long a5, long
 	long r = at_split(dirfd, kpath, &dir, name, MAX_NAME);
 	if(r < 0 && r != -ENOSYS)return r;
 	if(r == -ENOSYS)return sys_mkdir(path, mode, 0, 0, 0, 0);
-	return FsMkdirAt(dir, name, (int)mode);
+	long fr = FsMkdirAt(dir, name, (int)mode);
+	return fr;
 }
 
 /*
@@ -1180,6 +1242,23 @@ static long sys_openat(long dirfd, long path, long flags, long mode, long a5, lo
 	char kpath[256];
 	long pr = at_read_path(path, kpath, 256);
 	if(pr)return pr;
+	long oret;
+	if((int)dirfd != AT_FDCWD && kpath[0] != '/'){
+		if(dirfd >= 0 && dirfd < MAX_FD && current_task->files[dirfd].used && current_task->files[dirfd].mnt){
+			char full[512];
+			if(at_full_path(dirfd, kpath, full, (int)sizeof(full)) == 0){
+				int fd;
+				for(fd = 3; fd < MAX_FD; fd++){
+					if(!current_task->files[fd].used)break;
+				}
+				if(fd >= MAX_FD)return -ENFILE;
+				int or = FsOpen(full, (int)flags, &current_task->files[fd]);
+				if(or != 0)oret = or;
+				else oret = fd;
+				return oret;
+			}
+		}
+	}
 	struct dentry *dir = NULL;
 	char name[MAX_NAME];
 	long r = at_split(dirfd, kpath, &dir, name, MAX_NAME);
@@ -1297,7 +1376,7 @@ static long stat_of_fd(long fd, stat_t *st){
 		st->st_ino = (uint64_t)(uintptr_t)current_task->files[fd].anon;
 		st->st_nlink = 1;
 		st->st_blksize = 4096;
-		if(ao->kind == ANON_SOCKET && SockIsUnixBound((int)fd)){
+		if(ao->kind == ANON_SOCKET){
 			st->st_mode = S_IFSOCK | 0777;
 		}else{
 			st->st_mode = S_IFREG | 0600;
@@ -1335,6 +1414,7 @@ static long sys_statx(long dirfd, long path, long flags, long mask, long buf, lo
 	if(!current_task || !current_task->mm)return -ENOSYS;
 	if(!buf)return -EFAULT;
 	stat_t st;
+	uint32_t mnt_id = 0;
 	//检查目标是否为fd自身
 	_Bool self = false;
 	if(!path){
@@ -1351,6 +1431,8 @@ static long sys_statx(long dirfd, long path, long flags, long mask, long buf, lo
 	if(self){
 		long r = stat_of_fd(dirfd, &st);
 		if(r)return r;
+		if((int)dirfd >= 0 && (int)dirfd < MAX_FD && current_task->files[dirfd].mnt)
+			mnt_id = current_task->files[dirfd].mnt->mnt_id;
 	}else{
 		char kpath[256];
 		if(strncpy_from_user(kpath, (void*)path, 256) < 0)return -EFAULT;
@@ -1365,11 +1447,12 @@ static long sys_statx(long dirfd, long path, long flags, long mask, long buf, lo
 			r = FsStat(kpath,&st);
 		}
 		if(r)return r;
+		FsStatMntId(kpath, &mnt_id);
 	}
 	//填充statx
 	statx_t sx;
 	memset(&sx, 0, sizeof(sx));
-	sx.stx_mask = STATX_BASIC_STATS;
+	sx.stx_mask = STATX_BASIC_STATS | STATX_MNT_ID;
 	sx.stx_blksize = (uint32_t)st.st_blksize;
 	sx.stx_nlink = (uint32_t)st.st_nlink;
 	sx.stx_uid = (uint32_t)st.st_uid;
@@ -1388,6 +1471,7 @@ static long sys_statx(long dirfd, long path, long flags, long mask, long buf, lo
 	sx.stx_dev_minor = (uint32_t)MINOR((uint32_t)st.st_dev);
 	sx.stx_rdev_major = (uint32_t)MAJOR((uint32_t)st.st_rdev);
 	sx.stx_rdev_minor = (uint32_t)MINOR((uint32_t)st.st_rdev);
+	sx.stx_mnt_id = mnt_id;
 	if(copy_to_user((void*)buf, &sx, sizeof(sx)))return -EFAULT;
 	return 0;
 }
@@ -1546,7 +1630,33 @@ static long sys_chdir(long path, long a2, long a3, long a4, long a5, long a6){
 	if(!path)return -EFAULT;
 	char kpath[256];
 	if(strncpy_from_user(kpath, (void*)path, 256) < 0)return -EFAULT;
-	return FsChdir(kpath);
+	long cr = FsChdir(kpath);
+	return cr;
+}
+
+/*
+ * int chroot(const char *path)
+ * 改变进程根目录
+ */
+static long sys_chroot(long path, long a2, long a3, long a4, long a5, long a6){
+   (void)a2; (void)a3; (void)a4; (void)a5; (void)a6;
+   if(!current_task || !current_task->mm)return -ENOSYS;
+   if(!path)return -EFAULT;
+   if(!CredIsRoot(CurrentCred()))return -EPERM;
+   char kpath[256];
+   if(strncpy_from_user(kpath, (void*)path, 256) < 0)return -EFAULT;
+   return FsChroot(kpath);
+}
+
+/*
+ * int fchdir(int fd)
+ * 按已打开的目录fd切换工作目录(O_PATH打开的目录fd同样可用)
+ */
+static long sys_fchdir(long fd, long a2, long a3, long a4, long a5, long a6){
+	(void)a2; (void)a3; (void)a4; (void)a5; (void)a6;
+	if(!current_task || !current_task->mm)return -ENOSYS;
+	if(fd < 0 || fd >= MAX_FD || !current_task->files[fd].used)return -EBADF;
+	return FsFchdir(&current_task->files[fd]);
 }
 /*DeepSeek V4 Flash-END*/
 /*DeepSeek V4 Pro*/
@@ -1558,6 +1668,42 @@ static long sys_ioctl(long fd, long request, long arg, long a4, long a5, long a6
 	(void)a4; (void)a5; (void)a6;
 	if(!current_task)return -ENOTTY;
 	if(fd < 0 || fd >= MAX_FD)return -ENOTTY;
+	//块设备ioctl
+	if(current_task->files[fd].used && current_task->files[fd].inode &&
+	   (current_task->files[fd].inode->i_mode & S_IFMT) == S_IFBLK){
+		uint32_t rmaj = MAJOR((uint32_t)current_task->files[fd].inode->i_rdev);
+		uint32_t rmin = MINOR((uint32_t)current_task->files[fd].inode->i_rdev);
+		bdev_t *bd = NULL;
+		for(int i = 0;i < BlkBdevCount();i ++){
+			bdev_t *b = BlkBdevAt(i);
+			if(b && b->bd_major == rmaj && b->bd_minor == rmin){ bd = b; break; }
+		}
+		if(bd){
+			switch((unsigned long)request){
+			case 0x80081272:{//BLKGETSIZE64
+				uint64_t sz = bd->bd_nr_sectors * 512ULL;
+				if(copy_to_user((void*)arg, &sz, sizeof(sz)))return -EFAULT;
+				return 0;
+			}
+			case 0x1260:{//BLKGETSIZE
+				uint32_t sz = (uint32_t)(bd->bd_nr_sectors & 0xffffffffu);
+				if(copy_to_user((void*)arg, &sz, sizeof(sz)))return -EFAULT;
+				return 0;
+			}
+			case 0x1268:{//BLKSSZGET
+				uint32_t s = bd->bd_block_size ? bd->bd_block_size : 512;
+				if(copy_to_user((void*)arg, &s, sizeof(s)))return -EFAULT;
+				return 0;
+			}
+			case 0x127B:{//BLKPBSZGET
+				uint32_t s = 512;
+				if(copy_to_user((void*)arg, &s, sizeof(s)))return -EFAULT;
+				return 0;
+			}
+			default:return -ENOTTY;
+			}
+		}
+	}
 	//仅控制台fd: 已打开的虚拟控制台 或 未使用的0/1/2
 	if(!fd_is_console(fd) && !(fd < 3 && !current_task->files[fd].used))return -ENOTTY;
 	switch((unsigned long)request){
@@ -2193,6 +2339,9 @@ static long sys_fcntl(long fd, long cmd, long arg, long a4, long a5, long a6){
 	case F_SETLK://6
 	case F_SETLKW://7
 		return 0;
+	case 37://F_OFD_SETLK
+	case 38://F_OFD_SETLKW
+		return 0;
 	case F_SETOWN://8
 		return 0;
 	case F_GETOWN://9
@@ -2682,6 +2831,16 @@ static long sys_prctl(long option, long a2, long a3, long a4, long a5, long a6){
 }
 
 /*
+ * int personality(unsigned long persona)
+ *
+ */
+static long sys_personality(long persona, long a2, long a3, long a4, long a5, long a6){
+	(void)a2; (void)a3; (void)a4; (void)a5; (void)a6;
+	if(persona != 0 && persona != 0xffffffffUL && persona != (0xffffffffUL | 0x8000000UL))return -EINVAL;
+	return 0;
+}
+
+/*
  * pid_t gettid(void)
  */
 static long sys_gettid(long a, long b, long c, long a4, long a5, long a6){
@@ -3155,15 +3314,29 @@ static long sys_mincore(long addr, long len, long vec, long a4, long a5, long a6
 	if(!current_task || !current_task->mm)return -ENOMEM;
 	if(len <= 0)return -EINVAL;
 	if((uint64_t)addr & (PAGE_SIZE - 1))return -EINVAL;
+	mm_struct *mm = current_task->mm;
+	uint64_t start = (uint64_t)addr;
 	uint64_t pages = ((uint64_t)len + PAGE_SIZE - 1) / PAGE_SIZE;
-	if(pages > 4096)pages = 4096;
 	uint8_t one[256];
 	memset(one, 1, sizeof(one));
-	for(uint64_t i = 0; i < pages; ){
-		uint64_t n = pages - i;
+	uint64_t done = 0;
+	while(done < pages){
+		uint64_t n = pages - done;
 		if(n > sizeof(one))n = sizeof(one);
-		if(copy_to_user((char*)vec + i, one, n))return -EFAULT;
-		i += n;
+		//区间内每一页都必须落在某个VMA里
+		for(uint64_t k = 0;k < n;k ++){
+			uint64_t va = start + (done + k) * PAGE_SIZE;
+			int found = 0;
+			struct list_node *pos = mm->mmap.next;
+			while(pos != &mm->mmap){
+				vm_area_t *v = (vm_area_t*)pos;
+				if((va >= v->vm_start) && (va < v->vm_end)){ found = 1; break; }
+				pos = pos->next;
+			}
+			if(!found)return -ENOMEM;
+		}
+		if(copy_to_user((char*)vec + done, one, n))return -EFAULT;
+		done += n;
 	}
 	return 0;
 }
@@ -3174,6 +3347,12 @@ static long sys_unshare(long flags, long a2, long a3, long a4, long a5, long a6)
 	if(!current_task)return -EPERM;
 	const long known = 0x7E000000L | 0x20000L | 0x02000000L | 0x04000000L | 0x00020000L;
 	if(flags & ~known)return -EINVAL;
+	if(flags & 0x00020000L){
+		struct mnt_namespace *ns = MntNsAlloc();
+		if(!ns)return -ENOMEM;
+		if(current_task->fs_mntns)MntNsPut(current_task->fs_mntns);
+		current_task->fs_mntns = ns;
+	}
 	return 0;
 }
 
@@ -3188,8 +3367,7 @@ static long sys_faccessat2(long dirfd, long path, long mode, long flags, long a5
 }
 
 static long sys_fchmodat2(long dirfd, long path, long mode, long flags, long a5, long a6){
-	(void)flags;
-	return sys_fchmodat(dirfd, path, mode, 0, a5, a6);
+	return sys_fchmodat(dirfd, path, mode, flags, a5, a6);
 }
 
 static long sys_fallocate(long fd, long mode, long off, long len, long a5, long a6){
@@ -3243,13 +3421,12 @@ static syscall_fn syscall_table[SYSCALL_TABLE_SIZE];
 
 //系统调用分发器
 long syscall_dispatch(long num, long a1, long a2, long a3, long a5, long a6){
-	if(num < 0 || num >= SYSCALL_TABLE_SIZE)return -ENOSYS;
+   if(num < 0 || num >= SYSCALL_TABLE_SIZE)return -ENOSYS;
     //获取处理函数
-	syscall_fn fn = syscall_table[num];
-	if(!fn)return -ENOSYS;
-	long a4 = *(long*)(user_kernel_stack_top - 128 + 40);
-	long ret = fn(a1, a2, a3, a4, a5, a6);//调用处理函数
-	SignalDeliverUser(ret);//返回用户前投递待处理信号
+   syscall_fn fn = syscall_table[num];
+   if(!fn)return -ENOSYS;
+   long a4 = *(long*)(user_kernel_stack_top - 128 + 40);
+   long ret = fn(a1, a2, a3, a4, a5, a6);//调用处理函数
 	return ret;
 }
 
@@ -3889,8 +4066,20 @@ static long sys_sendto(long fd, long buf, long len, long flags, long a5, long a6
  * 接收数据
  */
 static long sys_recvfrom(long fd, long buf, long len, long flags, long a5, long a6){
-	(void)flags; (void)a6;
+	(void)a6;
 	if(len < 0)return -EINVAL;
+	if(flags & MSG_PEEK){
+		int64_t plen = SockRecvPeek((int)fd, NULL, 0);
+		if(plen <= 0)return (long)plen;
+		if((flags & MSG_TRUNC) || !buf)return (long)plen;
+		char pbuf[512];
+		long want = len < (long)sizeof(pbuf) ? len : (long)sizeof(pbuf);
+		int64_t n = SockRecvPeek((int)fd, pbuf, (uint64_t)want);
+		if(n <= 0)return (long)n;
+		long out = (long)n < len ? (long)n : len;
+		if(copy_to_user((void*)buf, pbuf, (unsigned long)out))return -EFAULT;
+		return out;
+	}
 	char kbuf[512];
 	long want = len < (long)sizeof(kbuf) ? len : (long)sizeof(kbuf);
 	char from[108];
@@ -3923,6 +4112,7 @@ static long sys_sendmsg(long fd, long msg, long flags, long a4, long a5, long a6
 	if(copy_from_user(&mh, (void*)msg, sizeof(mh)))return -EFAULT;
 	//目标地址(数据报)
 	char dst[108];
+	uint32_t nl_groups = 0, nl_pid = 0;
 	dst[0] = 0;
 	if(mh.name && mh.namelen >= 3){
 		ksockaddr_un_t ka;
@@ -3933,6 +4123,13 @@ static long sys_sendmsg(long fd, long msg, long flags, long a4, long a5, long a6
 			int pl = (int)n - (int)sizeof(uint16_t);
 			if(pl > (int)sizeof(dst) - 1)pl = (int)sizeof(dst) - 1;
 			if(pl > 0){ memcpy(dst, ka.sun_path, (unsigned long)pl); dst[pl] = 0; }
+		}else if(ka.sun_family == AF_NETLINK){
+			ksockaddr_nl_t nl;
+			memset(&nl, 0, sizeof(nl));
+			long n2 = mh.namelen < (long)sizeof(nl) ? (long)mh.namelen : (long)sizeof(nl);
+			if(copy_from_user(&nl, mh.name, (unsigned long)n2))return -EFAULT;
+			nl_groups = nl.nl_groups;
+			nl_pid    = nl.nl_pid;
 		}
 	}
 	//控制消息(SCM_RIGHTS / SCM_CREDENTIALS)
@@ -3989,7 +4186,12 @@ static long sys_sendmsg(long fd, long msg, long flags, long a4, long a5, long a6
 		}
 		off += chunk;
 	}
-	int64_t n = SockSendMsg((int)fd, kbuf, off, ctl, ctllen, dst[0] ? dst : NULL);
+	int64_t n;
+	if(SockIsNetlink((int)fd)){
+		n = SockNetlinkSend((int)fd, kbuf, off, nl_groups, nl_pid);
+	}else{
+		n = SockSendMsg((int)fd, kbuf, off, ctl, ctllen, dst[0] ? dst : NULL);
+	}
 	Pmm_Free((void*)VIRT_TO_PHYS((uintptr_t)kbuf), pages);
 	if(ctl)Pmm_Free((void*)VIRT_TO_PHYS((uintptr_t)ctl), 1);
 	return (long)n;
@@ -4000,10 +4202,30 @@ static long sys_sendmsg(long fd, long msg, long flags, long a4, long a5, long a6
  * 接收数据并回填控制消息
  */
 static long sys_recvmsg(long fd, long msg, long flags, long a4, long a5, long a6){
-	(void)flags; (void)a4; (void)a5; (void)a6;
+	(void)a4; (void)a5; (void)a6;
 	if(!msg)return -EFAULT;
 	struct { void *name; uint32_t namelen; void *iov; uint64_t iovlen; void *control; uint64_t controllen; uint32_t flags; } mh;
 	if(copy_from_user(&mh, (void*)msg, sizeof(mh)))return -EFAULT;
+	//MSG_PEEK,只探下一条数据报长度,不消费
+	if(flags & MSG_PEEK){
+		int64_t plen = SockRecvPeek((int)fd, NULL, 0);
+		if(plen <= 0)return (long)plen;
+		if(mh.name && mh.namelen){
+			ksockaddr_nl_t snl; memset(&snl, 0, sizeof(snl));
+			snl.nl_family = AF_NETLINK; snl.nl_groups = 1;
+			uint32_t w = mh.namelen < (uint32_t)sizeof(snl) ? mh.namelen : (uint32_t)sizeof(snl);
+			if(copy_to_user(mh.name, &snl, (unsigned long)w))return -EFAULT;
+			uint32_t nl_len = (uint32_t)sizeof(snl);
+			if(copy_to_user((char*)msg + 8, &nl_len, sizeof(nl_len)))return -EFAULT;
+		}
+		if(mh.control){
+			uint64_t z = 0;
+			if(copy_to_user((char*)msg + 40, &z, sizeof(z)))return -EFAULT;
+		}
+		uint32_t fo = 0;
+		if(copy_to_user((char*)msg + 48, &fo, sizeof(fo)))return -EFAULT;
+		return (long)plen;
+	}
 	if(!mh.iov || mh.iovlen == 0)return 0;
 	char *ctl = NULL;
 	uint64_t ctlcap = 0;
@@ -4069,8 +4291,22 @@ static long sys_recvmsg(long fd, long msg, long flags, long a4, long a5, long a6
 		uint64_t cl = ctlout;
 		if(copy_to_user((char*)msg + 40, &cl, sizeof(cl)))return -EFAULT;
 	}
-	uint32_t namelen_out = 0;
-	if(copy_to_user((char*)msg + 8, &namelen_out, sizeof(namelen_out)))return -EFAULT;
+	if(SockIsNetlink((int)fd)){
+		ksockaddr_nl_t snl;
+		memset(&snl, 0, sizeof(snl));
+		snl.nl_family = AF_NETLINK;
+		snl.nl_pid    = 0;
+		snl.nl_groups = 1;
+		uint32_t nl_len = (uint32_t)sizeof(snl);
+		if(mh.name && mh.namelen){
+			uint32_t w = mh.namelen < nl_len ? mh.namelen : nl_len;
+			if(copy_to_user(mh.name, &snl, (unsigned long)w))return -EFAULT;
+		}
+		if(copy_to_user((char*)msg + 8, &nl_len, sizeof(nl_len)))return -EFAULT;
+	}else{
+		uint32_t namelen_out = 0;
+		if(copy_to_user((char*)msg + 8, &namelen_out, sizeof(namelen_out)))return -EFAULT;
+	}
 	uint32_t flags_out = 0;
 	if(copy_to_user((char*)msg + 48, &flags_out, sizeof(flags_out)))return -EFAULT;
 	return (long)n;
@@ -4154,6 +4390,8 @@ void InitSyscall(void){
 	syscall_table[SYS_SYMLINKAT]  = sys_symlinkat;
 	syscall_table[SYS_GETCWD]     = sys_getcwd;
 	syscall_table[SYS_CHDIR]      = sys_chdir;
+	syscall_table[SYS_FCHDIR]     = sys_fchdir;
+	syscall_table[SYS_CHROOT]     = sys_chroot;
 	syscall_table[SYS_IOCTL]      = sys_ioctl;
 	syscall_table[SYS_PIPE]       = sys_pipe;
 	syscall_table[SYS_PIPE2]      = sys_pipe2;
@@ -4226,6 +4464,7 @@ void InitSyscall(void){
 	syscall_table[SYS_SIGALTSTACK]      = sys_sigaltstack;
 	syscall_table[SYS_FCNTL]            = sys_fcntl;
 	syscall_table[SYS_PRCTL]            = sys_prctl;
+	syscall_table[SYS_PERSONALITY]      = sys_personality;
 	syscall_table[SYS_GETTID]           = sys_gettid;
 	syscall_table[SYS_SCHED_GETAFFINITY] = sys_sched_getaffinity;
 	syscall_table[SYS_GETPID]     = sys_getpid;
@@ -4258,6 +4497,7 @@ void InitSyscall(void){
 	syscall_table[SYS_MOUNT]      = sys_mount;
 	syscall_table[SYS_VHANGUP]    = sys_vhangup;
 	syscall_table[SYS_UMOUNT2]    = sys_umount2;
+	syscall_table[SYS_MOUNT_SETATTR] = sys_mount_setattr;
 	syscall_table[SYS_MKDIR]      = sys_mkdir;
 	syscall_table[SYS_MKDIRAT]    = sys_mkdirat;
 	syscall_table[SYS_RMDIR]      = sys_rmdir;

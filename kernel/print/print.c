@@ -14,7 +14,7 @@
 #include <poll.h>
 
 
-#define USER_PRINTK_LEVEL 2 //用户程序可打印的最低级别
+#define USER_PRINTK_LEVEL 2
 
 int early_printk(const char* fmt, ...){
 	char buf[256];
@@ -334,7 +334,7 @@ void print_to_console(int count){
 	for (i = 0; i < to_print; i++) {
 		info = &PRINTK_log_info[(idx + i) % PRINTK_COUNT_MAX];
 		if (info->start < 0 || info->length < 0 || info->start + info->length >= PRINTK_TEXT_BUFFER_SIZE)continue;//文本已被覆盖的陈旧条目
-		if (info->level > PRINTK_LVL_INFO)continue;//DEBUG 级只进环形缓冲区，不上屏
+		if (info->level > PRINTK_LVL_INFO)continue;//DEBUG级只进环形缓冲区，不上屏
 		if((info->fac != PRINTK_FAC_KERNEL) && (info->level > USER_PRINTK_LEVEL))continue;//非内核设施的严重级别日志不显示
 		//无等级，原样直出，不套任何格式
 		if (info->level == PRINTK_LVL_NONE) {

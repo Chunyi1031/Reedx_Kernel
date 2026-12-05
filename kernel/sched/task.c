@@ -223,7 +223,9 @@ task_struct* TaskPickNext(void) {
     struct list_node *pos;
     struct list_node *safe_next;
     task_struct *task;
+    int guard = 0;
     list_for_each_safe(pos, safe_next, &task_list_head) {
+        if(++guard > 4096)break;
         task = container_of(pos, task_struct, list);
         if(task->state != TASK_READY)continue;//僵尸/阻塞任务跳过
         list_del(pos);//从链表中移除该任务
@@ -274,8 +276,14 @@ int TaskGetAll(task_struct **buf, int max){
 void TaskExit(){
     current_task->state = TASK_TERMINATED;//标记为僵尸
     //僵尸重新挂回任务链表
-    if(list_has_node(&current_task->list))list_del(&current_task->list);
-    list_add_tail(&current_task->list, &task_list_head);
+    {
+        uint64_t rf;
+        __asm__ volatile("pushfq\n\tpopq %0" : "=r"(rf) :: "memory");
+        cli();
+        if(list_has_node(&current_task->list))list_del(&current_task->list);
+        list_add_tail(&current_task->list, &task_list_head);
+        if(rf & 0x200)sti();
+    }
     //先回收自己的僵尸子进程
     task_struct *zombie;
     while((zombie = find_zombie_child(current_task->pid, 0)) != NULL)TaskKill(zombie);
@@ -319,6 +327,16 @@ void TaskKill(task_struct* t){
     if(t->fs_cwd.dentry){
         dput(t->fs_cwd.dentry);
         t->fs_cwd.dentry = NULL;
+    }
+    //还回根目录
+    if(t->fs_root.dentry){
+        dput(t->fs_root.dentry);
+        t->fs_root.dentry = NULL;
+    }
+    //还回挂载命名空间
+    if(t->fs_mntns){
+        MntNsPut(t->fs_mntns);
+        t->fs_mntns = NULL;
     }
     SignalFree(t);//释放信号动作表
     memset(t,0,TASK_STRUCT_PAGES * 4096);
