@@ -395,6 +395,9 @@ int do_execve(const char *path, char *const argv[], char *const envp[]){
     t->fs_base = 0;
     exec_wrmsr(IA32_FS_BASE, 0);
     sti();
+    //清除调试寄存器
+    __asm__ volatile("mov %0, %%dr6" : : "r"(0ULL));
+    __asm__ volatile("mov %0, %%dr7" : : "r"(0ULL));
     SignalExecReset(t);
     //修改syscall帧
     uint64_t *p = (uint64_t*)(user_kernel_stack_top - 128);

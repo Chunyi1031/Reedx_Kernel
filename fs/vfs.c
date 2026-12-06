@@ -487,6 +487,20 @@ uint64_t FsRead(fs_file_t *f, void *buf, uint64_t len){
     return (n > 0) ? (uint64_t)n : 0;
 }
 
+//从指定偏移读
+uint64_t FsReadAt(fs_file_t *f, void *buf, uint64_t len, uint64_t off){
+    if(!f || !f->used || !f->f || !f->inode)return 0;
+    if((f->flags & O_ACCMODE) == O_WRONLY)return 0;
+    const struct file_operations *op = f->f->f_op ? f->f->f_op : f->inode->i_fop;
+    if(!op || !op->read)return 0;
+    uint64_t pos = off;
+    uint64_t lk;
+    spin_lock_irqsave(&g_fs_lock, lk);
+    int64_t n = op->read(f->f, (char*)buf, len, &pos);
+    spin_unlock_irqrestore(&g_fs_lock, lk);
+    return (n > 0) ? (uint64_t)n : 0;
+}
+
 uint64_t FsWrite(fs_file_t *f, const void *buf, uint64_t len){
     if(!f || !f->used || !f->f || !f->inode)return 0;
     if((f->flags & O_ACCMODE) == O_RDONLY)return 0;

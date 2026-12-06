@@ -9,6 +9,7 @@
  */
 #include <vfs.h>
 #include <mm/kslab.h>
+#include <mm/pagecache.h>
 #include <print.h>
 
 #define ICACHE_BUCKETS 4096u   //必须是 2 的幂
@@ -123,6 +124,7 @@ static void icache_shrink(void){
         }
         spin_unlock_irqrestore(&g_icache_lock, flags);
         if(victim){
+            PageCacheInvalidate(victim->i_ino);//inode号会被新文件复用,旧缓存页必须作废
             ino_free(victim->i_sb, victim);
             g_st_evict ++;
         }
@@ -201,6 +203,7 @@ void Iput(struct inode *inode){
         if(inode->i_hash.next)l_del(&inode->i_hash);
         if(g_nr_inodes)g_nr_inodes --;
         spin_unlock_irqrestore(&g_icache_lock, flags);
+        PageCacheInvalidate(inode->i_ino);//inode号会被新文件复用,旧缓存页必须作废
         if(sb && sb->s_op && sb->s_op->evict_inode)sb->s_op->evict_inode(inode);
         ino_free(sb, inode);
         g_st_evict ++;

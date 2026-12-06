@@ -77,6 +77,35 @@ static int user_range_ok(uintptr_t va, uint64_t n){
     return 0;
 }
 
+static int user_page_writable(uintptr_t va){
+    if(!current_task || !current_task->mm)return -1;
+    if(va >= USER_VADDR_MAX)return -1;
+    mm_struct *mm = current_task->mm;
+    uintptr_t page = va & PAGE_MASK;
+    uintptr_t *pte = (uintptr_t*)get_pte((uintptr_t)mm->pgd, page, 0, 0);
+    if(pte && ((*pte) & PTE_PRESENT)){
+        if(*pte & (PTE_WRITABLE | PTE_COW))return 0;
+        vm_area_t *vma = find_vma(mm, page);
+        return (vma && (vma->vm_flags & VM_WRITE)) ? 0 : -1;
+    }
+    vm_area_t *vma = find_vma(mm, page);
+    if(vma)return (vma->vm_flags & VM_WRITE) ? 0 : -1;
+    if(mm->brk > mm->start_brk && page >= mm->start_brk && page < mm->brk)return 0;
+    return -1;
+}
+
+static int user_range_writable(uintptr_t va, uint64_t n){
+    uint64_t i = 0;
+    while(i < n){
+        uintptr_t p = va + i;
+        if(user_page_writable(p))return -1;
+        uint64_t step = PAGE_SIZE - (p & (PAGE_SIZE - 1));
+        if(step > n - i)step = n - i;
+        i += step;
+    }
+    return 0;
+}
+
 //从用户空间复制
 uint64_t copy_from_user(void *to, const void *from, uint64_t n){
     uintptr_t uaddr = (uintptr_t)from;
@@ -95,6 +124,7 @@ uint64_t copy_to_user(void *to, const void *from, uint64_t n){
     if (!to || !from) return n;
     if (uaddr >= USER_VADDR_MAX || uaddr + n > USER_VADDR_MAX) return n;
     if (user_range_ok(uaddr, n))return n;
+    if (user_range_writable(uaddr, n))return n;//写只读映射按EFAULT处理
     memcpy(to, from, n);
     return 0;
 }
@@ -3500,7 +3530,7 @@ static long sys_mmap(long addr, long length, long prot, long flags, long fd, lon
 		if(addr == 0 || ((uintptr_t)addr & (PAGE_SIZE - 1)))return -EINVAL;
 		vaddr = (uintptr_t)addr;
 		if(vaddr + bytes > USER_VADDR_MAX)return -EINVAL;
-		vmm_munmap(current_task->mm, vaddr, (uint64_t)length);
+		if(vmm_munmap(current_task->mm, vaddr, (uint64_t)length))return -ENOMEM;//munmap失败时不能继续建新VMA, 否则会在残留映射上叠出重叠区间
 	}else{
 		uintptr_t hint = (addr != 0) ? (uintptr_t)addr : current_task->mm->mmap_hint;
 		vaddr = vmm_find_gap(current_task->mm, hint, bytes);

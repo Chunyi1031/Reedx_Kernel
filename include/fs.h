@@ -169,6 +169,7 @@ int FsExistsAt(struct dentry *dir, const char *name);//存在性检查(0存在,-
 
 void FsClose(fs_file_t *f);//关闭文件
 uint64_t FsRead(fs_file_t *f, void *buf, uint64_t len);//读取文件
+uint64_t FsReadAt(fs_file_t *f, void *buf, uint64_t len, uint64_t off);//从指定偏移读
 uint64_t FsWrite(fs_file_t *f, const void *buf, uint64_t len);//写入文件
 int FsSeek(fs_file_t *f, int64_t off, int whence);//移动文件指针
 uint64_t FsSize(fs_file_t *f);//获取文件大小

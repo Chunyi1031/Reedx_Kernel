@@ -58,6 +58,10 @@ syscall_entry:
     /* 返回值写回 rax 槽位 */
     movq %rax, 112(%rsp)
 
+    /* 返回用户态前投递待处理信号 */
+    movq %rax, %rdi
+    call SignalDeliverUser
+
     /* 恢复寄存器（逆序弹栈） */
     popq %r15
     popq %r14

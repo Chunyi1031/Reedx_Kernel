@@ -194,19 +194,19 @@ int vmm_file_fill_page(vm_area_t *vma, uintptr_t page_va, uintptr_t kpage){
     //计算偏移
     uint64_t fsz = (ff->inode ? ff->inode->i_size : 0);
     uint64_t off = (vma->vm_pgoff + (page_va - vma->vm_start) / PAGE_SIZE) * PAGE_SIZE;
-    if(off >= fsz)return 0;
+    if(off >= fsz)return -1;//访问落在文件末尾之后，按SIGBUS处理
     //计算要读的字节数，最多读一页
     uint64_t want = fsz - off;
     if(want > PAGE_SIZE)want = PAGE_SIZE;
     char *dst = (char*)PHYS_TO_VIRT(kpage);
-    FsSeek(ff,(int64_t)off,SEEK_SET);//移动文件指针
     //读取
     uint64_t got = 0;
     while(got < want){
-        uint64_t n = FsRead(ff, dst + got, want - got);
+        uint64_t n = FsReadAt(ff, dst + got, want - got, off + got);
         if(!n)break;
         got += n;
     }
+    if(got != want)return -1;//短读
     return 0;
 }
 
@@ -572,7 +572,7 @@ static void vmm_clone_pagetable(uintptr_t src_table, uintptr_t dst_table, int le
         uintptr_t entry = src_virt[i];
         if (!(entry & PTE_PRESENT)) continue;
         uintptr_t child_phys = pte_get_paddr(entry);
-        uint64_t flags = entry & 0xFFFULL;
+        uint64_t flags = entry & (0xFFFULL | PTE_NO_EXECUTE);
         if (level < 3 && !(entry & PTE_HUGE)) {
             uintptr_t new_child_phys = (uintptr_t)Pmm_Malloc(1);
             if (!new_child_phys)return;
@@ -710,7 +710,6 @@ mm_struct* vmm_clone_address_space(mm_struct *src_mm){
     dst_mm->start_brk  = src_mm->start_brk;
     dst_mm->brk        = src_mm->brk;
     dst_mm->start_stack = src_mm->start_stack;
-    dst_mm->total_vm   = src_mm->total_vm;
     dst_mm->rss        = src_mm->rss;
     //复制VMA链表
     if (vma_clone_range(src_mm, dst_mm) != 0) {
@@ -847,6 +846,7 @@ int vmm_munmap(mm_struct *mm, uintptr_t vaddr, uint64_t length){
     uintptr_t end = (vaddr + length + PAGE_SIZE - 1) & PAGE_MASK;
     uint64_t pages = (end - start) / PAGE_SIZE;
     _Bool sane = mm_vma_list_sane(mm);
+    if(!sane)return -1;//链表已损坏时不能先释放物理页再跳过VMA删除
     //拆掉之前先把这一段的文件映射脏页写回
     if(sane){
         vm_area_t *w;

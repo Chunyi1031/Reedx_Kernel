@@ -69,6 +69,7 @@ static int exc_to_signal(uint32_t vector){
 	case INT_GATE_MF: return SIGFPE;
 	case INT_GATE_UD: return SIGILL;
 	case INT_GATE_BP: return SIGTRAP;
+	case INT_GATE_DB: return SIGTRAP;
 	default:          return SIGSEGV;
 	}
 }
@@ -221,6 +222,7 @@ static int do_wp_fix(mm_struct *mm, uintptr_t fault_addr){
 	uint64_t entry = *pte;
 	if(!(entry & PTE_PRESENT))return -1;
 	if(entry & PTE_WRITABLE)return 1;
+	if(entry & PTE_COW)return -1;
 	*pte = (entry & ~PTE_COW) | PTE_WRITABLE;
 	__asm__ volatile("invlpg (%0)" : : "r"(vaddr) : "memory");
 	return 0;
@@ -240,6 +242,15 @@ static void user_fault_report(const char *what, exc_frame_t *f, uint64_t error_c
 	early_printk("  RAX=%p RBX=%p RCX=%p RDX=%p RSI=%p RDI=%p RBP=%p\n",
 	             (void*)f->rax, (void*)f->rbx, (void*)f->rcx, (void*)f->rdx,
 	             (void*)f->rsi, (void*)f->rdi, (void*)f->rbp);
+	early_printk("  R8=%p R9=%p R10=%p R11=%p R12=%p R13=%p R14=%p R15=%p\n",
+	             (void*)f->r8, (void*)f->r9, (void*)f->r10, (void*)f->r11,
+	             (void*)f->r12, (void*)f->r13, (void*)f->r14, (void*)f->r15);
+	if(current_task && current_task->mm){
+		vm_area_t *rv = find_vma(current_task->mm, rip);
+		if(rv)early_printk("  RIPvma [%p,%p) fl=%lx pgoff=%lx\n",
+		                   (void*)rv->vm_start, (void*)rv->vm_end, rv->vm_flags, rv->vm_pgoff);
+		else early_printk("  RIP not in any vma\n");
+	}
 }
 
 void interrupt_PF(exc_frame_t *f){
@@ -341,6 +352,11 @@ void interrupt_PF(exc_frame_t *f){
 		}
 	}
 pf_error:
+	if((error_code & PF_ERR_USER) && current_task && current_task->mm){
+		vm_area_t *v = find_vma(current_task->mm, fault_addr);
+		if(v)early_printk("  PF: CR2 in vma [%p,%p) fl=%lx\n", (void*)v->vm_start, (void*)v->vm_end, v->vm_flags);
+		else early_printk("  PF: CR2 not in any vma\n");
+	}
 	//用户态缺页且无法处理=
 	if((error_code & PF_ERR_USER) || (fault_addr < USER_VADDR_MAX && current_task && current_task->mm && find_vma(current_task->mm, fault_addr) != NULL)){
 		user_fault_report(exception_names[INT_GATE_PF], f, error_code, true, fault_addr);

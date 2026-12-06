@@ -168,10 +168,28 @@ static int pc_fill_window(uint64_t ino, uint64_t fsize, uint64_t pgoff,
         void *pg = Pmm_Malloc(1);
         if(!pg){ pc_put_slot(slot); break; }//内存不足, 保留已填充的页
         memcpy((void*)PHYS_TO_VIRT((uintptr_t)pg), g_pc_scratch + (k << PAGE_SHIFT), PAGE_SIZE);
+        uint64_t pend = (po + 1) << PAGE_SHIFT;
+        if(pend > fsize)memset((void*)PHYS_TO_VIRT((uintptr_t)pg) + (fsize - (po << PAGE_SHIFT)), 0, pend - fsize);
         pc_insert(slot, ino, fsize, po, pg);
         g_pc_fill_pages++;
     }
-    return pc_find(ino, fsize, pgoff) != PC_NIL;
+    if(pc_find(ino, fsize, pgoff) != PC_NIL)return 1;
+    {
+        uint64_t one  = pgoff << PAGE_SHIFT;
+        uint64_t need = fsize - one;
+        if(need > PAGE_SIZE)need = PAGE_SIZE;
+        uint64_t n1 = fill(ctx, one, g_pc_scratch, need);
+        if(!n1)return 0;
+        uint32_t slot = pc_alloc_slot();
+        if(slot == PC_NIL)return 0;
+        void *pg = Pmm_Malloc(1);
+        if(!pg){ pc_put_slot(slot); return 0; }
+        memset((void*)PHYS_TO_VIRT((uintptr_t)pg), 0, PAGE_SIZE);
+        memcpy((void*)PHYS_TO_VIRT((uintptr_t)pg), g_pc_scratch, n1);
+        pc_insert(slot, ino, fsize, pgoff, pg);
+        g_pc_fill_pages++;
+    }
+    return 1;
 }
 
 //---------------------------------------------------------------------------
