@@ -29,6 +29,8 @@ static inline void task_wrmsr(uint32_t msr, uint64_t val){
 	__asm__ volatile ("wrmsr" : : "a"(low), "d"(high), "c"(msr) : "memory");
 }
 
+#define TASK_DEAD_MAX 16
+
 static struct list_node task_list_head = {&task_list_head, &task_list_head};//任务链表头
 task_struct* current_task = NULL;//当前运行的任务
 task_struct* kernel_task = NULL;//内核任务
@@ -88,7 +90,7 @@ static inline _Bool list_has_node(struct list_node *node) {
 #define offsetof(type, member) ((size_t)&(((type*)0)->member))
 #define container_of(ptr, type, member) ((type*)((char*)(ptr) - offsetof(type, member)))
 #define list_for_each(pos, head) for(pos = (head)->next; pos != (head); pos = pos->next) //正向遍历（不安全删除）
-#define list_for_each_safe(pos, tmp, head) for(pos = (head)->next, tmp = pos->next;pos != (head);pos = tmp, tmp = pos->next) //正向遍历（安全删除）
+#define list_for_each_safe(pos, tmp, head) for(pos = (head)->next, tmp = (pos == (head) || !pos) ? NULL : pos->next; pos && pos != (head); pos = tmp, tmp = (pos == (head) || !pos) ? NULL : pos->next) //正向遍历（安全删除）
 #define list_for_each_prev(pos, head) for(pos = (head)->prev; pos != (head); pos = pos->prev) //反向遍历（不安全删除）
 #define list_for_each_entry(pos, head, member) \
     for(pos = container_of((head)->next, typeof(*pos), member); &pos->member != (head); pos = container_of(pos->member.next, typeof(*pos), member))
@@ -740,12 +742,19 @@ void schedule(){
         switch_to(&prev->context.rsp, &next->context.rsp);//切换任务上下文
     }
     //清理终止任务
-    struct list_node *pos, *tmp;
-    list_for_each_safe(pos, tmp, &task_list_head) {
-        task_struct *t = container_of(pos, task_struct, list);
-        if(t->state != TASK_TERMINATED)continue;
-        task_struct *parent = (t->parent > 0) ? TaskFind(t->parent) : NULL;
-        if(!parent || parent->state == TASK_TERMINATED)TaskKill(t);
+    {
+        task_struct *dead[TASK_DEAD_MAX];
+        int ndead = 0;
+        struct list_node *pos, *tmp;
+        list_for_each_safe(pos, tmp, &task_list_head) {
+            task_struct *t = container_of(pos, task_struct, list);
+            if(t->state != TASK_TERMINATED)continue;
+            if(t == current_task)continue;//自己由退出路径收尾
+            task_struct *parent = (t->parent > 0) ? TaskFind(t->parent) : NULL;
+            if(parent && parent->state != TASK_TERMINATED)continue;
+            if(ndead < TASK_DEAD_MAX)dead[ndead ++] = t;
+        }
+        for(int i = 0; i < ndead; i ++)TaskKill(dead[i]);
     }
 out:
     if(irq_was_enabled)sti();

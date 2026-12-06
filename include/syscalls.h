@@ -332,6 +332,7 @@
 #define EISDIR              21
 #define EINVAL              22
 #define ENOTTY              25
+#define ESPIPE              29
 #define ENFILE              23
 #define EMFILE              24
 #define ENOSPC              28
@@ -346,6 +347,7 @@
 #define ENOTSOCK            88
 #define EDESTADDRREQ        89
 #define EMSGSIZE            90
+#define ENOPROTOOPT         92
 #define EPROTONOSUPPORT     93
 #define ESOCKTNOSUPPORT     94
 #define EOPNOTSUPP          95

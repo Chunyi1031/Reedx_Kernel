@@ -114,7 +114,9 @@ exc_common_handler:
 	pushq %r15
 	subq $8, %rsp
 	movq %rsp, %rdi
+	subq $8, %rsp
 	call exc_dispatch
+	addq $8, %rsp
 	addq $8, %rsp
 	popq %r15
 	popq %r14
@@ -155,7 +157,9 @@ int_13_handler:
 	pushq %r15
 	subq $8, %rsp
 	movq %rsp, %rdi
+	subq $8, %rsp
 	call interrupt_GP
+	addq $8, %rsp
 	movq gp_recover_ip(%rip), %rax
 	testq %rax, %rax
 	jz 1f
@@ -202,7 +206,9 @@ int_14_handler:
 	pushq %r15
 	subq $8, %rsp
 	movq %rsp, %rdi
+	subq $8, %rsp
 	call interrupt_PF
+	addq $8, %rsp
 	addq $8, %rsp
 	popq %r15
 	popq %r14

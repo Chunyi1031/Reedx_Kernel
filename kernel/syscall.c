@@ -31,7 +31,6 @@
 #include <signals.h>
 #include <rtc.h>
 #include <delay.h>
-
 #include <irq.h>
 #include <acpi/power.h>
 
@@ -544,15 +543,13 @@ static long sys_pipe2(long fds, long flags, long a3, long a4, long a5, long a6){
 	int pflags = 0;
 	if(flags & O_CLOEXEC)pflags |= O_CLOEXEC;
 	if(flags & O_NONBLOCK)pflags |= O_NONBLOCK;
+	memset(&current_task->files[rfd], 0, sizeof(fs_file_t));
 	current_task->files[rfd].used = true;
-	current_task->files[rfd].inode = NULL;
 	current_task->files[rfd].pipe = p;
-	current_task->files[rfd].f = NULL;
 	current_task->files[rfd].flags = O_RDONLY | pflags;
+	memset(&current_task->files[wfd], 0, sizeof(fs_file_t));
 	current_task->files[wfd].used = true;
-	current_task->files[wfd].inode = NULL;
 	current_task->files[wfd].pipe = p;
-	current_task->files[wfd].f = NULL;
 	current_task->files[wfd].flags = O_WRONLY | pflags;
 	//输出到用户空间
 	int out[2] = {rfd, wfd};
@@ -1223,6 +1220,9 @@ static long sys_lseek(long fd, long off, long whence, long a4, long a5, long a6)
 	if (!current_task) return -EBADF;
 	if (fd < 0 || fd >= MAX_FD || !current_task->files[fd].used)return -EBADF;
 	if(current_task->files[fd].anon)return (long)AnonSeek(current_task->files[fd].anon, off, (int)whence);//匿名内存文件自带缓冲区,直接定位
+	//管道与没有打开描述的设备不可定位
+	if(current_task->files[fd].pipe)return -ESPIPE;
+	if(!current_task->files[fd].f)return -ESPIPE;
 	int r = FsSeek(&current_task->files[fd], off, (int)whence);
 	if (r < 0) return -EINVAL;
 	return r;

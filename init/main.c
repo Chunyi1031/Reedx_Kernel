@@ -6,6 +6,7 @@
  * 
  * Reedx内核入口点
  */
+#pragma GCC optimize ("O0")
 #include <klib.h>
 #include <desc.h>
 #include <idt.h>

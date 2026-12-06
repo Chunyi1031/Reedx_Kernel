@@ -59,6 +59,7 @@ struct ksocket {
     ksocket_t  *peer;      //已连接的对端
     _Bool       peer_eof;  //对端已关闭写方向
     _Bool       shut_rd;   //本端已关闭读方向
+    _Bool       shut_wr;   //本端已关闭写方向
     //接收环形缓冲
     char        rbuf[SKBUF_SIZE];
     uint32_t    rh;
@@ -79,6 +80,8 @@ struct ksocket {
     ksocket_t  *next_nl;//netlink全局链
     //对端凭据
     pid_t       peer_pid;
+    uint32_t    peer_uid;
+    uint32_t    peer_gid;
     //数据报队列(SOCK_DGRAM)
     struct sk_dgram *dgram_head;
     struct sk_dgram *dgram_tail;
@@ -375,10 +378,10 @@ static int64_t sk_write(anon_obj_t *o, const char *buf, uint64_t len){
         if(r)return r;
         return (int64_t)dn;
     }
-    //对端已不读或连接已断时才写不出去
-    if(s->peer_eof || !s->peer)return -EPIPE;
+    if(s->shut_wr || !s->peer)return -EPIPE;//本端已关写方向或对端已完全关闭时才写不出去
     int64_t total = 0;
     while((uint64_t)total < len){
+        if(!s->peer)return total ? total : -EPIPE;
         uint32_t space = sk_free(s->peer);
         if(space == 0){
             if(s->nonblock)return total ? total : -EAGAIN;
@@ -668,6 +671,12 @@ int SockListen(int fd, int backlog){
     s->listening = true;
     s->state = SS_LISTENING;
     s->listen_since = rtc_get_epoch();
+	//记下监听者身份
+	if(current_task){
+		s->peer_pid = current_task->pid;
+		s->peer_uid = current_task->cred.euid;
+		s->peer_gid = current_task->cred.egid;
+	}
     return 0;
 }
 
@@ -701,8 +710,14 @@ int SockConnect(int fd, const char *path){
     c->peer = srv;
     memcpy(srv->path, l->path, sizeof(srv->path));
     srv->state = c->state = SS_CONNECTED;
+    //服务端侧看到的对端是发起connect的进程
     srv->peer_pid = current_task ? current_task->pid : 0;
-    c->peer_pid = current_task ? current_task->pid : 0;
+    srv->peer_uid = current_task ? current_task->cred.euid : 0;
+    srv->peer_gid = current_task ? current_task->cred.egid : 0;
+    //连接端看到的对端是监听者
+    c->peer_pid = l->peer_pid;
+    c->peer_uid = l->peer_uid;
+    c->peer_gid = l->peer_gid;
     l->pending[l->npending ++] = srv;
     srv->in_accept_queue = true;
     if(l->npending == 1)l->pend_since = rtc_get_epoch();
@@ -745,10 +760,14 @@ int SockShutdown(int fd, int how){
         s->rc = 0;
     }
     if((how == KSHUT_WR) || (how == KSHUT_RDWR)){
+        s->shut_wr = true;
         if(s->peer){
-            s->peer->peer = NULL;
-            s->peer->peer_eof = true;//对端再写会得到 EPIPE,读到EOF
-            s->peer = NULL;//本端写不出去
+            s->peer->peer_eof = true;//对端读到EOF
+            if(how == KSHUT_RDWR){
+                s->peer->peer = NULL;
+                s->peer->state = SS_UNCONNECTED;
+                s->peer = NULL;
+            }
         }
     }
     PollWakeAll();//唤醒等待者
@@ -823,10 +842,8 @@ int SockGetOpt(int fd, int level, int optname, void *val, int *len){
             k_ucred_t *c = (k_ucred_t*)val;
             memset(c,0,sizeof(*c));
             c->pid = s->peer_pid;
-            if(current_task){
-                c->uid = current_task->cred.euid;
-                c->gid = current_task->cred.egid;
-            }
+            c->uid = s->peer_uid;
+            c->gid = s->peer_gid;
             *len = (int)sizeof(k_ucred_t);
             return 0;
         }
@@ -841,11 +858,7 @@ int SockGetOpt(int fd, int level, int optname, void *val, int *len){
             *len = 4;
             return 0;
         default:
-            if(*len >= 4){
-                *(int*)val = 0;
-                *len = 4;
-            }
-            return 0;
+            return -ENOPROTOOPT;
     }
 }
 
@@ -1025,19 +1038,27 @@ int64_t SockSendMsg(int fd, const char *buf, uint64_t len, const char *ctl, uint
         return -EPIPE;
     }
     int64_t w = sk_write((anon_obj_t*)s, buf, len);
-    if(w < 0){ if(a)sk_anc_free(a); return w; }
-    if(!a && s->peer->passcred){
+    if(w < 0){
+        if(a)sk_anc_free(a);
+        return w;
+    }
+    ksocket_t *pr = s->peer;
+    if(!pr){
+        if(a)sk_anc_free(a);
+        return w;
+    }
+    if(!a && pr->passcred){
         a = (sk_anc_t*)Pmm_MallocVirt(1);
         if(a)memset(a, 0, PAGE_SIZE);
     }
     if(a){
-        if(s->peer->passcred){
+        if(pr->passcred){
             a->has_cred = true;
             a->pid = current_task ? current_task->pid : 0;
             a->uid = current_task ? current_task->cred.euid : 0;
             a->gid = current_task ? current_task->cred.egid : 0;
         }
-        sk_anc_push(s->peer, a);
+        sk_anc_push(pr, a);
     }
     return w;
 }

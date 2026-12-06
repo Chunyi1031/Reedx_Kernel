@@ -49,7 +49,9 @@ irq_common_handler:
 	subq $8, %rsp
 	movq %rsp, %rsi
 	movq 128(%rsp), %rdi
+	subq $8, %rsp
 	call irq_dispatch
+	addq $8, %rsp
 	addq $8, %rsp
 	popq %r15
 	popq %r14

@@ -34,7 +34,9 @@ default_int_handler_entry:
 	pushq %r15
 
 	subq $8, %rsp/*栈对齐调整*/
+	subq $8, %rsp
 	call default_int_handler/*调用中断处理程序*/
+	addq $8, %rsp
 	addq $8, %rsp/*恢复栈对齐*/
 
 	popq %r15
