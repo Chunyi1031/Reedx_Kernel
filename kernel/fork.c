@@ -88,6 +88,19 @@ pid_t do_fork_ex(uintptr_t child_stack, uint64_t tls){
 	child->tgid = child->pid;
 	child->state = TASK_READY;
 	child->parent = parent->pid;//记录父子关系
+	//子任务不继承跟踪/停止状态
+	child->ptracer = 0;
+	child->ptrace_opts = 0;
+	child->ptrace_stopped = 0;
+	child->ptrace_reported = 0;
+	child->ptrace_stop_sig = 0;
+	child->ptrace_sycall = 0;
+	child->ptrace_sig = 0;
+	child->ptrace_event = 0;
+	child->ptrace_insys = 0;
+	child->job_stopped = 0;
+	child->job_stop_sig = 0;
+	child->job_reported = 0;
 	child->exit_code = 0;
 	waitq_init(&child->child_wq);
 	child->mm = child_mm;

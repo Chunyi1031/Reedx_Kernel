@@ -78,6 +78,23 @@ typedef struct task_struct {
     pid_t               vfork_parent;//等待本进程exec/退出的父进程pid
     int                 vfork_waiting;//父进程是否正在等待
     int                 sig_exit;   //被信号终止时的信号号
+    pid_t               ptracer;    //跟踪本进程的tracer(pid)
+    uint32_t            ptrace_opts;//PTRACE_O_* 选项
+    int                 ptrace_stopped;//正处于ptrace停止点
+    int                 ptrace_reported;//当前停止点是否已上报
+    int                 ptrace_stop_sig;//上报给wait的信号
+    int                 ptrace_sycall;//每次系统调用入口/出口都停
+    int                 ptrace_sig;  //恢复时注入的信号
+    int                 ptrace_event;//停止事件类型
+    int                 ptrace_insys;//正在执行系统调用
+    uint64_t            ptrace_nr;   //暂存的调用号
+    uint64_t            ptrace_args[6];//暂存的六个参数
+    uint64_t            ptrace_rip;  //入口快照:用户RIP
+    uint64_t            ptrace_rsp;  //入口快照:用户RSP
+    uint64_t            ptrace_rax;  //出口快照:返回值
+    int                 job_stopped;//因SIGSTOP类信号而停止
+    int                 job_stop_sig;//停止信号号
+    int                 job_reported;//停止是否已上报给父进程
     cred_t              cred;       //进程身份
     struct list_node    list;       //就绪链表节点
     struct list_node    wait_node;  //等待队列节点
@@ -153,6 +170,7 @@ task_struct* TaskFindChild(pid_t parent_pid, pid_t child_pid);
  * @return 找到返回僵尸任务指针,否则NULL
  */
 task_struct* TaskFindZombie(pid_t parent_pid, pid_t child_pid);
+int TaskHasChild(pid_t parent_pid);//父进程是否还有子任务
 task_struct* TaskPickNext(void);//从任务链表中取出下一个就绪任务
 task_struct* TaskPeekNext(void);//查看下一个就绪任务
 /**

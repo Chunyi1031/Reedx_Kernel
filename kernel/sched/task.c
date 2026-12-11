@@ -215,6 +215,18 @@ task_struct* TaskFindZombie(pid_t parent_pid, pid_t child_pid){
     return find_zombie_child(parent_pid, child_pid);
 }
 
+//父进程是否还有子任务
+int TaskHasChild(pid_t parent_pid){
+    if(parent_pid <= 0)return 0;
+    struct list_node *pos;
+    task_struct *task;
+    list_for_each(pos, &task_list_head) {
+        task = container_of(pos, task_struct, list);
+        if(task->parent == parent_pid)return 1;
+    }
+    return 0;
+}
+
 
 task_struct* TaskPickNext(void) {
     //如果链表为空，返回 NULL

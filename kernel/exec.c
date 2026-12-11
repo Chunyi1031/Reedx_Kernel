@@ -21,6 +21,7 @@
 #include <anon.h>
 #include <pipe.h>
 #include <socket.h>
+#include <ptrace.h>
 
 #define EXEC_STACK_PAGES  2048     //用户栈大小(8MB)
 #define EXEC_STACK_PREFAULT_PAGES 128  //栈顶
@@ -561,6 +562,7 @@ static long exec_common(const char *path_in, long argv, long envp){
             f->used    = false;
         }
     }
+    if(r == 0)PtraceExecStop();//被跟踪时在exec成功后停下
     return r;
 err:
     Pmm_Free((void*)VIRT_TO_PHYS((uintptr_t)page), EXEC_TMP_PAGES);

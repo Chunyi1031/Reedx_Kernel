@@ -28,6 +28,7 @@
 #include <anon.h>
 #include <inotify.h>
 #include <socket.h>
+#include <ptrace.h>
 #include <signals.h>
 #include <rtc.h>
 #include <delay.h>
@@ -3174,6 +3175,28 @@ long sys_waitpid(long pid, long wstatus, long options, long a4, long a5, long a6
 	if(child_pid == 0 || child_pid < -1)return -EINVAL;
 	task_struct *zombie;
 	for(;;){
+		if(child_pid <= 0 && !TaskHasChild(current_task->pid))return -ECHILD;
+		//0.tracer正在等子进程的ptrace停止事件
+		{
+			task_struct *st = PtraceFindStopped(current_task->pid, child_pid);
+			if(st){
+				int code = (((unsigned)st->ptrace_stop_sig & 0xFF) << 8) | 0x7F;
+				if(st->ptrace_event >= PTRACE_EVENT_EXEC)code |= ((unsigned)st->ptrace_event << 16);
+				st->ptrace_reported = 1;
+				if(wstatus && copy_to_user((void*)wstatus, &code, sizeof(code)))return -EFAULT;
+				return st->pid;
+			}
+		}
+		//0b.报告作业控制停止的子进程
+		{
+			task_struct *js = JobFindStopped(current_task->pid, child_pid);
+			if(js && ((options & WUNTRACED) || js->ptracer)){
+				int jcode = (((unsigned)js->job_stop_sig & 0xFF) << 8) | 0x7F;
+				js->job_reported = 1;
+				if(wstatus && copy_to_user((void*)wstatus, &jcode, sizeof(jcode)))return -EFAULT;
+				return js->pid;
+			}
+		}
 		//1.先扫描已退出的僵尸子进程
 		zombie = TaskFindZombie(current_task->pid, child_pid);
 		if(zombie)break;
@@ -3456,7 +3479,10 @@ long syscall_dispatch(long num, long a1, long a2, long a3, long a5, long a6){
    syscall_fn fn = syscall_table[num];
    if(!fn)return -ENOSYS;
    long a4 = *(long*)(user_kernel_stack_top - 128 + 40);
+   PtraceSyscallEntry(num, a1, a2, a3, a4, a5, a6);//被跟踪时可能在入口停下
    long ret = fn(a1, a2, a3, a4, a5, a6);//调用处理函数
+   PtraceSyscallExit(ret);//被跟踪时可能在出口停下
+	JobStopWait();//被SIGSTOP停住时阻塞在这里
 	return ret;
 }
 
@@ -4520,6 +4546,7 @@ void InitSyscall(void){
 	syscall_table[SYS_EXIT]       = sys_exit;
 	syscall_table[SYS_WAIT4]      = sys_waitpid;
 	syscall_table[SYS_WAITID]     = sys_waitid;
+	syscall_table[SYS_PTRACE]     = sys_ptrace;
 	syscall_table[SYS_PAUSE]      = sys_pause;
 	syscall_table[SYS_CLOSE_RANGE]= sys_close_range;
 	syscall_table[SYS_OPENAT2]    = sys_openat2;

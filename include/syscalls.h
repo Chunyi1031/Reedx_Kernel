@@ -102,6 +102,7 @@
 #define SYS_GETEUID                 107
 #define SYS_GETEGID                 108
 #define SYS_SETPGID                 109
+#define SYS_PTRACE                  101
 #define SYS_SETSID                  112
 #define SYS_SETREUID                113
 #define SYS_SETREGID                114
@@ -359,6 +360,7 @@
 #define ECONNREFUSED        111
 
 #define WNOHANG             1 //waitpid选项
+#define WUNTRACED           2
 #define WEXITED             4 //waitid:等待子进程退出
 #define WNOWAIT             0x01000000 //waitid:只返回信息,不回收僵尸
 

@@ -102,12 +102,72 @@ int SignalPending(void){
 void SignalSend(task_struct *t, int sig, int code, pid_t sender, int status){
 	if(!t || sig <= 0 || sig >= MAX_SIG)return;
 	if(t->state == TASK_TERMINATED)return;
+	//解除停止,不排入待投递
+	if(sig == SIGCONT){
+		if(t->job_stopped){
+			t->job_stopped = 0;
+			t->job_reported = 0;
+			if(!t->ptrace_stopped && t->state == TASK_BLOCKED)TaskWake(t);
+		}
+		return;
+	}
+	if(sig == SIGKILL){
+		t->job_stopped = 0;
+		t->ptrace_stopped = 0;
+		t->job_reported = 0;
+		t->sigpending |= 1ULL << sig;
+		t->sig_last_code = code;
+		t->sig_last_pid = sender;
+		t->sig_last_status = status;
+		if(t->state == TASK_BLOCKED)TaskWake(t);
+		PollWakeAll();
+		return;
+	}
+	//作业控制停止信号
+	if(sig == SIGSTOP || sig == SIGTSTP || sig == SIGTTIN || sig == SIGTTOU){
+		t->job_stopped = 1;
+		t->job_stop_sig = sig;
+		t->job_reported = 0;
+		if(t->parent > 0){
+			task_struct *p = TaskFind(t->parent);
+			if(p)SignalSend(p, SIGCHLD, 1, t->pid, 0x7F);
+		}
+		return;
+	}
 	t->sigpending |= 1ULL << sig;
 	t->sig_last_code = code;
 	t->sig_last_pid = sender;
 	t->sig_last_status = status;
 	if(t->state == TASK_BLOCKED)TaskWake(t);//让阻塞中的任务尽快回到投递点
 	PollWakeAll();
+}
+
+//处于作业控制停止且尚未上报的子进程
+struct task_struct *JobFindStopped(pid_t ppid, pid_t pid){
+	task_struct *t;
+	if(pid > 0){
+		t = TaskFind(pid);
+		if(t && t->parent == ppid && t->job_stopped && !t->job_reported)return t;
+		return NULL;
+	}
+	for(int p = 1;p < 4096;p ++){
+		t = TaskFind((pid_t)p);
+		if(t && t->parent == ppid && t->job_stopped && !t->job_reported)return t;
+	}
+	return NULL;
+}
+
+//没被SIGCONT解除前一直阻塞在系统调用出口
+void JobStopWait(void){
+	task_struct *t = current_task;
+	if(!t)return;
+	while(t->job_stopped || t->ptrace_stopped){
+		t->wait_node.prev = NULL;
+		t->wait_node.next = NULL;
+		t->state = TASK_BLOCKED;
+		schedule();
+	}
+	t->state = TASK_RUNNING;
 }
 
 //用户寄存器快照(系统调用出口与中断返回两条投递路径共用)
