@@ -78,7 +78,7 @@ static int exc_to_signal(uint32_t vector){
 	}
 }
 
-//读控制寄存器, 崩溃现场里一起打出来
+//读控制寄存器
 static inline uint64_t read_cr0(void){ uint64_t v; __asm__ volatile("mov %%cr0,%0" : "=r"(v)); return v; }
 static inline uint64_t read_cr2(void){ uint64_t v; __asm__ volatile("mov %%cr2,%0" : "=r"(v)); return v; }
 static inline uint64_t read_cr3(void){ uint64_t v; __asm__ volatile("mov %%cr3,%0" : "=r"(v)); return v; }
@@ -237,32 +237,29 @@ static int do_wp_fix(mm_struct *mm, uintptr_t fault_addr){
 	return 0;
 }
 
-static void user_fault_report(const char *what, exc_frame_t *f, uint64_t error_code,
-                              _Bool have_cr2, uintptr_t cr2){
+static void user_fault_report(const char *what, exc_frame_t *f, uint64_t error_code,  _Bool have_cr2, uintptr_t cr2){
 	uintptr_t rip = (uintptr_t)f->rip;
 	int pid = current_task ? (int)current_task->pid : -1;
 	const char *comm = (current_task && current_task->name[0]) ? current_task->name : "?";
 #if USER_EXC_VERBOSE
 	early_printk("\033[0;33m");//黄色标注异常现场
 #endif
-	if(have_cr2)
-		early_printk("%s [USER] pid=%d(%s) ec=%X RIP=%p CR2=%p\n",
-		             what, pid, comm, (int)error_code, (void*)rip, (void*)cr2);
-	else
-		early_printk("%s [USER] pid=%d(%s) ec=%X RIP=%p\n",
-		             what, pid, comm, (int)error_code, (void*)rip);
+	if(have_cr2){
+		printk(PRINTK_ERR"%s [USER] PID=%d(%s) ErrorCode=%X RIP=%p CR2=%p",what, pid, comm, (int)error_code, (void*)rip, (void*)cr2);
+	}else{
+		printk(PRINTK_ERR"%s [USER] PID=%d(%s) ErrorCode=%X RIP=%p\n",what, pid, comm, (int)error_code, (void*)rip);
+	}
+#if USER_EXC_VERBOSE
 	{
 		vm_area_t *rv = (current_task && current_task->mm) ? find_vma(current_task->mm, rip) : NULL;
 		vm_area_t *cv = (have_cr2 && current_task && current_task->mm) ? find_vma(current_task->mm, cr2) : NULL;
-		if(rv)early_printk("  rip[%p,%p) fl=%lx", (void*)rv->vm_start, (void*)rv->vm_end, rv->vm_flags);
-		else  early_printk("  rip none");
+		if(rv)printk("  rip[%p,%p) fl=%lx", (void*)rv->vm_start, (void*)rv->vm_end, rv->vm_flags);
+		else  printk("  rip none");
 		if(have_cr2){
-			if(cv)early_printk("  cr2[%p,%p) fl=%lx", (void*)cv->vm_start, (void*)cv->vm_end, cv->vm_flags);
-			else  early_printk("  cr2 none");
+			if(cv)printk("  cr2[%p,%p) fl=%lx", (void*)cv->vm_start, (void*)cv->vm_end, cv->vm_flags);
+			else  printk("  cr2 none");
 		}
-		early_printk("\n");
 	}
-#if USER_EXC_VERBOSE
 	early_printk("  RAX=%p RBX=%p RCX=%p RDX=%p RSI=%p RDI=%p RBP=%p\n",
 	             (void*)f->rax, (void*)f->rbx, (void*)f->rcx, (void*)f->rdx,
 	             (void*)f->rsi, (void*)f->rdi, (void*)f->rbp);
@@ -405,8 +402,9 @@ void interrupt_PF(exc_frame_t *f){
 		}
 	}
 pf_error:
-	//用户态缺页且无法处理
-	if((error_code & PF_ERR_USER) || (fault_addr < USER_VADDR_MAX && current_task && current_task->mm && find_vma(current_task->mm, fault_addr) != NULL)){
+	//用户态缺页,或内核态访问用户地址，杀进程
+	if((error_code & PF_ERR_USER) ||
+	   (fault_addr < USER_VADDR_MAX && fault_addr >= PAGE_SIZE && current_task && current_task->mm)){
 		user_fault_report(exception_names[INT_GATE_PF], f, error_code, true, fault_addr);
 		user_exception_exit(SIGSEGV);
 	}

@@ -206,8 +206,8 @@ static int ahci_port_stop(void){
 // 启动端口
 static void ahci_port_start(void){
     volatile uint32_t *px = port_regs();
-    // 等 CR 清(若仍在运行)
-    while(px[AHCI_PxCMD / 4] & AHCI_PxCMD_CR);
+    // 等 CR 清(若仍在运行), 超时就放弃启动
+    if(ahci_wait_cr_clear())return;
     // 设 FRE + ST
     px[AHCI_PxCMD / 4] |= AHCI_PxCMD_FRE;
     px[AHCI_PxCMD / 4] |= AHCI_PxCMD_ST;

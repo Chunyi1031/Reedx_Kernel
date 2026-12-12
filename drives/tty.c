@@ -806,11 +806,13 @@ static long tty_term_read(char *kbuf, long count){
     }
     //非规范模式: 单键直返
     if(!(g_tty_term.lflag & TTY_ICANON)){
-        char c;
-        do{
-            c = GetKey();
-        //Ctrl+Z(VSUSP)/Ctrl+\(VQUIT)不能当输入字符交给程序
-        }while((g_tty_term.lflag & TTY_ISIG) && (c == (char)g_tty_term.cc[10] || c == (char)g_tty_term.cc[1]));
+        char c = GetKey();
+        //Ctrl+Z(VSUSP)/Ctrl+\(VQUIT): 投停止/退出信号
+        if((g_tty_term.lflag & TTY_ISIG) && (c == (char)g_tty_term.cc[10] || c == (char)g_tty_term.cc[1])){
+            int sig = (c == (char)g_tty_term.cc[10]) ? SIGTSTP : SIGQUIT;
+            if(current_task)SignalSend(current_task, sig, SI_KERNEL, 0, 0);
+            return -EINTR;
+        }
         tty_echo_char(c);
         kbuf[0] = c;
         return 1;
@@ -875,10 +877,13 @@ static long tty_term_read(char *kbuf, long count){
             while(g_line_len > 0)tty_erase_last();
             continue;
         }
-        //Ctrl+Z(VSUSP)/Ctrl+\(VQUIT)
+        //Ctrl+Z(VSUSP)/Ctrl+\(VQUIT): 投停止/退出信号
         if((g_tty_term.lflag & TTY_ISIG) && (c == (char)g_tty_term.cc[10] || c == (char)g_tty_term.cc[1])){
-            if(g_tty_term.lflag & TTY_ECHO)tty_echo(c == (char)g_tty_term.cc[10] ? "^Z" : "^\\", 2);
-            continue;
+            int sig = (c == (char)g_tty_term.cc[10]) ? SIGTSTP : SIGQUIT;
+            if(g_tty_term.lflag & TTY_ECHO)tty_echo(sig == SIGTSTP ? "^Z" : "^\\", 2);
+            g_line_len = 0;
+            if(current_task)SignalSend(current_task, sig, SI_KERNEL, 0, 0);
+            return -EINTR;
         }
         //普通字符/回车
         if(c == '\n'){

@@ -263,9 +263,12 @@ static int nvme_admin_submit(nvme_sqe_t *sqe){
         }
         NVME_POLL_DELAY(t);
     }
-    if(r == -3)printk(PRINTK_ERR"NVMe: cmd 0x%x timeout sqtail=%u cqhead=%u csts=0x%x",
-                      sqe->opcode, g_nvme.sq_tail, g_nvme.cq_head, NVME_RD32(NVME_REG_CSTS));
-    //不管成败都要还CQ头门铃
+    if(r == -3){
+        printk(PRINTK_ERR"NVMe: cmd 0x%x timeout sqtail=%u cqhead=%u csts=0x%x",
+               sqe->opcode, g_nvme.sq_tail, g_nvme.cq_head, NVME_RD32(NVME_REG_CSTS));
+        return r;//没有完成项, 不动CQ头和phase, 否则后续判完成全错位
+    }
+    //还CQ头门铃
     g_nvme.cq_head++;
     if(g_nvme.cq_head >= NVME_ADMIN_QD){
         g_nvme.cq_head = 0;
@@ -363,9 +366,12 @@ static int nvme_io_submit_raw(nvme_sqe_t *sqe){
         }
         NVME_POLL_DELAY(t);
     }
-    if(r == -3)printk(PRINTK_ERR"NVMe: io cmd 0x%x timeout sqtail=%u cqhead=%u csts=0x%x t=%u dt=%lu st=%x",
-                      sqe->opcode, g_nvme.iosq_tail, g_nvme.iocq_head, NVME_RD32(NVME_REG_CSTS),
-                      t, (unsigned long)(rdtsc() - tsc0), (unsigned)cq[i].status);
+    if(r == -3){
+        printk(PRINTK_ERR"NVMe: io cmd 0x%x timeout sqtail=%u cqhead=%u csts=0x%x t=%u dt=%lu st=%x",
+               sqe->opcode, g_nvme.iosq_tail, g_nvme.iocq_head, NVME_RD32(NVME_REG_CSTS),
+               t, (unsigned long)(rdtsc() - tsc0), (unsigned)cq[i].status);
+        return r;
+    }
     g_nvme.iocq_head++;
     if(g_nvme.iocq_head >= NVME_IO_QD){
         g_nvme.iocq_head = 0;
