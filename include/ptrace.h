@@ -54,23 +54,24 @@
 //带TRACESYSGOOD时的停止信号(SIGTRAP|0x80)
 #define PT_SIG_SYSCALL        0x85
 
-//tracee供tracer读取的入口快照
+//tracee供tracer读取的入口/出口快照
 typedef struct ptrace_syscall_info_k {
     uint8_t  op;        //1=入口,2=出口
     uint8_t  pad[3];
     uint32_t arch;
     uint64_t ip;        //用户RIP
     uint64_t sp;        //用户RSP
-    uint64_t nr;        //调用号
-    uint64_t args[6];   //六个参数
-    int64_t  rval;      //返回值
-    uint8_t  is_error;  //返回值是否为错误
+    union {
+        struct { uint64_t nr; uint64_t args[6]; } entry;//入口: 调用号与六个参数
+        struct { int64_t rval; uint8_t is_error; } out; //出口: 返回值
+    };
 } ptrace_syscall_info_k_t;
 
 long sys_ptrace(long request, long pid, long addr, long data, long a5, long a6);//ptrace系统调用
 void PtraceExecStop(void);//exec成功后给tracer一个停止事件
 void PtraceSyscallEntry(long nr, long a1, long a2, long a3, long a4, long a5, long a6);//系统调用入口钩子
 void PtraceSyscallExit(long ret);//系统调用出口钩子
-struct task_struct *PtraceFindStopped(pid_t ppid, pid_t pid);//找出处于ptrace停止且尚未上报的子进程
+struct task_struct *PtraceFindStopped(pid_t tracer, pid_t pid);//找出处于ptrace停止且尚未上报的跟踪任务
+_Bool PtraceHasTracee(pid_t tracer);//该tracer是否还有被跟踪的任务
 
 #endif

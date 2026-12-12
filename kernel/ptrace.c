@@ -12,6 +12,7 @@
 #include <print.h>
 #include <mm/pgtables.h>
 #include <mm/vmm.h>
+#include <poll.h>
 
 //syscall入口压栈的寄存器帧
 #define PT_FRAME    ((uint64_t*)(user_kernel_stack_top - 128))
@@ -57,6 +58,19 @@ static void ptrace_stop_current(int event, int stopsig){
     }
 }
 
+static void ptrace_pending_stop(void){
+    task_struct *t = current_task;
+    if(!t || !t->ptracer || !t->ptrace_stopped || t->ptrace_reported)return;
+    task_struct *tr = TaskFind(t->ptracer);
+    if(!tr)return;
+    SignalSend(tr, SIGCHLD, 1, t->pid, 0);
+    while(t->ptrace_stopped){
+        t->state = TASK_BLOCKED;
+        schedule();
+    }
+    t->state = TASK_RUNNING;
+}
+
 void PtraceExecStop(void){
     task_struct *t = current_task;
     if(!t || !t->ptracer)return;
@@ -68,6 +82,7 @@ void PtraceExecStop(void){
 void PtraceSyscallEntry(long nr, long a1, long a2, long a3, long a4, long a5, long a6){
     task_struct *t = current_task;
     if(!t || !t->ptracer)return;
+    ptrace_pending_stop();//先处理attach/interrupt挂起的停止请求
     t->ptrace_nr = (uint64_t)nr;
     t->ptrace_args[0] = (uint64_t)a1;
     t->ptrace_args[1] = (uint64_t)a2;
@@ -85,6 +100,7 @@ void PtraceSyscallEntry(long nr, long a1, long a2, long a3, long a4, long a5, lo
 void PtraceSyscallExit(long ret){
     task_struct *t = current_task;
     if(!t || !t->ptracer)return;
+    ptrace_pending_stop();//先处理attach/interrupt挂起的停止请求
     if(!t->ptrace_insys)return;//execve换完地址空间后不再发出口停止
     t->ptrace_rax = (uint64_t)ret;
     t->ptrace_insys = 0;
@@ -93,18 +109,28 @@ void PtraceSyscallExit(long ret){
     if(t->ptracer && t->ptrace_sycall)ptrace_stop_current(PTRACE_EVENT_SYSCALL_EXIT,(t->ptrace_opts & PTRACE_O_TRACESYSGOOD) ? PT_SIG_SYSCALL : 5);
 }
 
-struct task_struct *PtraceFindStopped(pid_t ppid, pid_t pid){
+//按tracer查找它正在等报告的停止任务
+struct task_struct *PtraceFindStopped(pid_t tracer, pid_t pid){
     task_struct *t;
     if(pid > 0){
         t = TaskFind(pid);
-        if(t && t->parent == ppid && t->ptrace_stopped && !t->ptrace_reported)return t;
+        if(t && t->ptracer == tracer && t->ptrace_stopped && !t->ptrace_reported)return t;
         return NULL;
     }
     for(int p = 1;p < 4096;p ++){
         t = TaskFind((pid_t)p);
-        if(t && t->parent == ppid && t->ptrace_stopped && !t->ptrace_reported)return t;
+        if(t && t->ptracer == tracer && t->ptrace_stopped && !t->ptrace_reported)return t;
     }
     return NULL;
+}
+
+//该tracer是否还有被跟踪的任务
+_Bool PtraceHasTracee(pid_t tracer){
+    for(int p = 1;p < 4096;p ++){
+        task_struct *t = TaskFind((pid_t)p);
+        if(t && t->ptracer == tracer)return true;
+    }
+    return false;
 }
 
 //按被跟踪进程的地址空间读写用户内存
@@ -170,6 +196,12 @@ long sys_ptrace(long request, long pid, long addr, long data, long a5, long a6){
         if(request == PTRACE_SEIZE){
             t->ptrace_opts = (uint32_t)data;
         }
+        t->ptrace_stopped  = 1;
+        t->ptrace_reported = 0;
+        t->ptrace_event    = PT_EVENT_STOP;
+        t->ptrace_stop_sig = SIGTRAP;
+        if(t->state == TASK_BLOCKED)TaskWake(t);
+        PollWakeAll();
         return 0;
     case PTRACE_DETACH:
         t->ptracer = 0;
@@ -185,6 +217,8 @@ long sys_ptrace(long request, long pid, long addr, long data, long a5, long a6){
         t->ptrace_reported = 0;
         t->ptrace_event = PT_EVENT_STOP;
         t->ptrace_stop_sig = SIGTRAP;
+        if(t->state == TASK_BLOCKED)TaskWake(t);
+        PollWakeAll();
         return 0;
     case PTRACE_CONT:
         t->ptrace_sycall = 0;
@@ -269,12 +303,12 @@ long sys_ptrace(long request, long pid, long addr, long data, long a5, long a6){
             memset(&info, 0, sizeof(info));
             if(t->ptrace_event == PTRACE_EVENT_SYSCALL_ENTRY){
                 info.op = 1;
-                info.nr = t->ptrace_nr;
-                for(int i = 0;i < 6;i ++)info.args[i] = t->ptrace_args[i];
+                info.entry.nr = t->ptrace_nr;
+                for(int i = 0;i < 6;i ++)info.entry.args[i] = t->ptrace_args[i];
             }else{
                 info.op = 2;
-                info.rval = (int64_t)t->ptrace_rax;
-                info.is_error = (t->ptrace_rax > (uint64_t)-4096) ? 1 : 0;
+                info.out.rval = (int64_t)t->ptrace_rax;
+                info.out.is_error = (t->ptrace_rax > (uint64_t)-4096) ? 1 : 0;
             }
             info.arch = 0xC000003EU;
             info.ip = t->ptrace_rip;

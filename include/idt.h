@@ -168,6 +168,13 @@ void set_trap_gate(uint32_t vector, void *handler);
  */
 void set_trap_gate_ist(uint32_t vector, void *handler, uint8_t ist);
 
+/**
+ * @brief 设置允许用户态触发的陷阱门(DPL=3)
+ * @param vector 中断号
+ * @param handler 处理函数
+ */
+void set_user_trap_gate(uint32_t vector, void *handler);
+
 #define DF_IST 1//双重故障使用的 IST 索引(TSS.ist[0])
 
 extern char exc_entries_start[];//由 .rept 宏生成的 32 个异常入口桩数组，每个 16 字节对齐

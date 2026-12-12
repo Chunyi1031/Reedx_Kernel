@@ -98,7 +98,7 @@ void fill_utsname(){
     strcpy(system_utsname.nodename,"(none)");
     strcpy(system_utsname.release,KERNEL_VERSION);
     sprintf(SYSTEM_buildStamp,"Reedx version %s built on %s by %s %s",KERNEL_VERSION,REEDX_BUILD_TIME,COMPILER_NAME,COMPILER_VERSION);
-    sprintf(system_utsname.version,"#%d %s",REEDX_BUILD_NUM,REEDX_BUILD_TIME);
+    sprintf(system_utsname.version,"Reedx Kernel #%d %s",REEDX_BUILD_NUM,REEDX_BUILD_TIME);
     strcpy(system_utsname.machine,"x86_64");
     strcpy(system_utsname.domainname,"(none)");
     printk(PRINTK_INFO"%s",SYSTEM_buildStamp);

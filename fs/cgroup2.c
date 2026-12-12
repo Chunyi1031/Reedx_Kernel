@@ -9,6 +9,8 @@
  * 由DeepSeek V4.1 Flash生成
  */
 #include <vfs.h>
+#include <task.h>
+#include <signals.h>
 #include <mm/kslab.h>
 #include <print.h>
 
@@ -70,6 +72,7 @@ static const struct {
 typedef struct cg2_inode_info {
     uint32_t         kind;    //CG2_K_*
     uint32_t         fid;     //伪文件编号(CG2_K_FILE时有效)
+    char             path[CG_PATH_MAX];//本cgroup路径
     struct list_node children;//子目录dentry链(挂在d_alias上)
 } cg2_inode_info_t;
 
@@ -99,22 +102,86 @@ static inline void l_del(struct list_node *n){
 //目录的children链用的是 dentry->d_fsnode 节点
 #define alias_dentry(node) ((struct dentry*)((uintptr_t)(node) - __builtin_offsetof(struct dentry, d_fsnode)))
 
+#define CG2_TASK_BATCH 256 //一次抽取的任务数上限
+
 typedef int (*dir_emit_t)(void *ctx, const char *name, int namelen,
                           uint64_t ino, int type, int64_t next_off);
 
 //==================== 内容生成 ====================
-//根目录是"最后一级",可以启用控制器;子目录沿用同样的文本
-static int cg2_gen(char *out, int cap, uint32_t fid){
+//任务所在cgroup是否在本cgroup(含子树)里
+static int cg2_path_match(const char *cg, const char *path){
+    int pl = (int)strlen(path);
+    if(pl == 0)return 1;
+    for(int i = 0;i < pl;i ++)if(cg[i] != path[i])return 0;
+    return cg[pl] == 0 || cg[pl] == '/';
+}
+
+//把任务登记到指定cgroup
+static void cg2_set_task_path(task_struct *t, const char *path){
+    if(!t)return;
+    int l = (int)strlen(path);
+    if(l >= CG_PATH_MAX)l = CG_PATH_MAX - 1;
+    memcpy(t->cg_path, path, (size_t)l);
+    t->cg_path[l] = 0;
+}
+
+//任务是否算本cgroup的活成员
+static _Bool cg2_is_member(task_struct *t, const char *path){
+    if(!t || !t->mm)return 0;
+    if(t->state == TASK_TERMINATED)return 0;
+    return (_Bool)cg2_path_match(t->cg_path, path);
+}
+
+//本cgroup(含子树)里的任务数
+static int cg2_count_pids(const char *path){
+    static task_struct *victims[CG2_TASK_BATCH];
+    int n = TaskGetAll(victims, CG2_TASK_BATCH), c = 0;
+    for(int i = 0;i < n;i ++)if(cg2_is_member(victims[i], path))c ++;
+    return c;
+}
+
+//列出本cgroup里的pid
+static int cg2_list_pids(char *out, int cap, const char *path, _Bool leaders_only){
+    static task_struct *victims[CG2_TASK_BATCH];
+    int n = TaskGetAll(victims, CG2_TASK_BATCH), off = 0;
+    for(int i = 0;i < n;i ++){
+        int k;
+        if(!cg2_is_member(victims[i], path))continue;
+        if(leaders_only && victims[i]->tgid != victims[i]->pid)continue;
+        if(off + 8 >= cap)break;
+        k = sprintf(out + off, "%d\n", (int)victims[i]->pid);
+        if(k <= 0)break;
+        off += k;
+    }
+    return off;
+}
+
+//杀掉本cgroup(含子树)里的全部任务
+static void cg2_kill_all(const char *path){
+    static task_struct *victims[CG2_TASK_BATCH];
+    int n = TaskGetAll(victims, CG2_TASK_BATCH);
+    pid_t sender = current_task ? current_task->pid : 0;
+    for(int i = 0;i < n;i ++){
+        if(!cg2_is_member(victims[i], path))continue;
+        if(victims[i]->pid <= 1)continue;
+        SignalSend(victims[i], SIGKILL, SI_USER, sender, 0);
+    }
+}
+
+static int cg2_gen(char *out, int cap, cg2_inode_info_t *ci){
+    uint32_t fid = ci ? ci->fid : 0;
+    const char *cgp = ci ? ci->path : "";
     switch(fid){
         case CG2_F_CONTROLLERS:
             return sprintf(out, "cpuset pids\n");
         case CG2_F_SUBTREE:
             return 0;//初始没有启用任何控制器
         case CG2_F_PROCS:
+            return cg2_list_pids(out, cap, cgp, true);
         case CG2_F_THREADS:
-            return 0;//不做真实记账,返回空表
+            return cg2_list_pids(out, cap, cgp, false);
         case CG2_F_EVENTS:
-            return sprintf(out, "populated 0\nfrozen 0\n");
+            return sprintf(out, "populated %d\nfrozen 0\n", cg2_count_pids(cgp) ? 1 : 0);
         case CG2_F_TYPE:
             return sprintf(out, "domain\n");
         case CG2_F_STAT:
@@ -129,7 +196,7 @@ static int cg2_gen(char *out, int cap, uint32_t fid){
         case CG2_F_PRESSURE:
             return sprintf(out, "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n");
         case CG2_F_PIDS_CURRENT:
-            return sprintf(out, "1\n");
+            return sprintf(out, "%d\n", cg2_count_pids(cgp));
         case CG2_F_PIDS_MAX:
             return sprintf(out, "max\n");
         case CG2_F_CPUSET_CPUS:
@@ -151,6 +218,7 @@ static struct inode *cg2_iget_dir(struct super_block *sb, uint64_t ino){
     if(!ci)return NULL;
     ci->kind = CG2_K_DIR;
     ci->fid  = 0;
+    ci->path[0] = 0;
     ci->children.prev = &ci->children;
     ci->children.next = &ci->children;
     inode->i_mode  = (uint16_t)(S_IFDIR | 0755);
@@ -164,13 +232,20 @@ static struct inode *cg2_iget_dir(struct super_block *sb, uint64_t ino){
     return inode;
 }
 
-static struct inode *cg2_iget_file(struct super_block *sb, uint64_t ino, uint32_t fid){
+static struct inode *cg2_iget_file(struct super_block *sb, uint64_t ino, uint32_t fid, const char *cgpath){
     struct inode *inode = IgetLocked(sb, ino);
     if(!inode)return NULL;
     cg2_inode_info_t *ci = CG2_INFO(inode);
     if(!ci)return NULL;
     ci->kind = CG2_K_FILE;
     ci->fid  = fid;
+    {
+        //拷入所属目录的cgroup路径
+        int pl = cgpath ? (int)strlen(cgpath) : 0;
+        if(pl >= CG_PATH_MAX)pl = CG_PATH_MAX - 1;
+        if(pl > 0)memcpy(ci->path, cgpath, (size_t)pl);
+        ci->path[pl] = 0;
+    }
     ci->children.prev = &ci->children;
     ci->children.next = &ci->children;
     inode->i_mode  = g_cg2_files[fid].mode;
@@ -217,7 +292,7 @@ static struct dentry *cg2_lookup(struct inode *dir, struct dentry *dentry, unsig
         //先查伪文件
         int fid = cg2_find_file(dentry->d_name, dentry->d_name_len);
         if(fid >= 0){
-            struct inode *inode = cg2_iget_file(dir->i_sb, CG2_INO_FILE(dir->i_ino, (uint32_t)fid), (uint32_t)fid);
+            struct inode *inode = cg2_iget_file(dir->i_sb, CG2_INO_FILE(dir->i_ino, (uint32_t)fid), (uint32_t)fid, ci->path);
             if(!inode){
                 d_add(dentry, NULL);
                 return NULL;
@@ -250,6 +325,20 @@ static int cg2_mkdir(struct inode *dir, struct dentry *dentry, uint16_t mode){
     struct super_block *sb = dir->i_sb;
     struct inode *inode = cg2_iget_dir(sb, sb->s_ino_next ++);
     if(!inode)return -ENOSPC;
+    //拼接子目录的cgroup路径
+    cg2_inode_info_t *pi = CG2_INFO(dir);
+    cg2_inode_info_t *chi = CG2_INFO(inode);
+    if(pi && chi){
+        int pl = (int)strlen(pi->path);
+        int nl = (int)dentry->d_name_len;
+        if(nl > CG_PATH_MAX - 2 - pl)nl = CG_PATH_MAX - 2 - pl;
+        if(nl < 0)nl = 0;
+        memcpy(chi->path, pi->path, (size_t)pl);
+        int off = pl;
+        if(pl > 0)chi->path[off ++] = '/';
+        memcpy(chi->path + off, dentry->d_name, (size_t)nl);
+        chi->path[off + nl] = 0;
+    }
     inode->i_mode = (uint16_t)((inode->i_mode & S_IFMT) | (mode & 07777));
     d_add(dentry, inode);
     Iput(inode);
@@ -314,8 +403,8 @@ static int64_t cg2_read(struct file *f, char *buf, uint64_t len, uint64_t *pos){
     if(!f || !f->f_inode || !buf || !pos)return -EINVAL;
     cg2_inode_info_t *ci = CG2_INFO(f->f_inode);
     if(!ci || ci->kind != CG2_K_FILE)return -EISDIR;
-    char tmp[128];
-    int n = cg2_gen(tmp, (int)sizeof(tmp), ci->fid);
+    char tmp[1024];
+    int n = cg2_gen(tmp, (int)sizeof(tmp), ci);
     if(n < 0)return n;
     if(*pos >= (uint64_t)n)return 0;
     uint64_t k = (uint64_t)n - *pos;
@@ -325,12 +414,27 @@ static int64_t cg2_read(struct file *f, char *buf, uint64_t len, uint64_t *pos){
     return (int64_t)k;
 }
 
-//写入一律接受但不做任何事(没有真实的资源控制)
+//只有成员登记与kill生效,其余写操作一律接受
 static int64_t cg2_write(struct file *f, const char *buf, uint64_t len, uint64_t *pos){
-    if(!f || !f->f_inode)return -EINVAL;
+    if(!f || !f->f_inode || !buf)return -EINVAL;
     cg2_inode_info_t *ci = CG2_INFO(f->f_inode);
     if(!ci || ci->kind != CG2_K_FILE)return -EISDIR;
     if(!g_cg2_files[ci->fid].writable)return -EPERM;
+    if(ci->fid == CG2_F_PROCS || ci->fid == CG2_F_THREADS){
+        //取行首的pid
+        uint32_t pid = 0;
+        int got = 0;
+        for(uint64_t i = 0;i < len && i < 32;i ++){
+            if(buf[i] >= '0' && buf[i] <= '9'){
+                pid = pid * 10 + (uint32_t)(buf[i] - '0');
+                got = 1;
+            }else if(got)break;
+        }
+        if(!got)return -EINVAL;
+        cg2_set_task_path(TaskFind((pid_t)pid), ci->path);
+    }else if(ci->fid == CG2_F_KILL){
+        cg2_kill_all(ci->path);
+    }
     if(pos)*pos += len;
     return (int64_t)len;
 }

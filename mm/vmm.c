@@ -456,6 +456,15 @@ void mmget(mm_struct *mm){
     spin_unlock(&mm->mm_lock);
 }
 
+//共享地址空间时增加用户计数与引用计数
+void mmget_users(mm_struct *mm){
+    if (!mm) return;
+    spin_lock(&mm->mm_lock);
+    mm->mm_users++;
+    mm->mm_count++;
+    spin_unlock(&mm->mm_lock);
+}
+
 //减少mm_count，归零时释放地址空间
 static void mmdrop(mm_struct *mm) {
     if (!mm) return;

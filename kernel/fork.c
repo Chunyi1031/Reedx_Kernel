@@ -21,6 +21,10 @@
 #define CLONE_SETTLS 0x00080000
 #define CLONE_VFORK  0x00004000
 #define CLONE_PIDFD  0x00001000
+#define CLONE_VM              0x00000100
+#define CLONE_THREAD          0x00010000
+#define CLONE_PARENT_SETTID   0x00100000
+#define CLONE_CHILD_CLEARTID  0x00200000
 
 __attribute__((naked))
 void fork_trampoline(void){
@@ -34,19 +38,22 @@ void fork_trampoline(void){
 }
 
 //执行fork
-pid_t do_fork_ex(uintptr_t child_stack, uint64_t tls){
+pid_t do_fork_ex(uint64_t flags, uintptr_t child_stack, uintptr_t ptid, uintptr_t ctid, uint64_t tls){
 	if (!current_task || !current_task->mm) return -1;
 	task_struct *parent = current_task;
+	_Bool share_vm  = (flags & CLONE_VM) != 0;
+	_Bool as_thread = (flags & CLONE_THREAD) != 0;
 	//COW复制地址空间
-	mm_struct *child_mm = vmm_clone_address_space(parent->mm);
+	mm_struct *child_mm = share_vm ? parent->mm : vmm_clone_address_space(parent->mm);
 	if (!child_mm) return -1;
+	if (share_vm) mmget_users(child_mm);
 	//分配子task_struct与内核栈
 	task_struct *child = (task_struct*)Pmm_MallocVirt(TASK_STRUCT_PAGES);
 	void *stack = Pmm_MallocVirt(TASK_KERNEL_STACK_PAGES);
 	if (!child || !stack) {
 		if (child) Pmm_Free((void*)VIRT_TO_PHYS((uintptr_t)child), TASK_STRUCT_PAGES);
 		if (stack) Pmm_Free((void*)VIRT_TO_PHYS((uintptr_t)stack), TASK_KERNEL_STACK_PAGES);
-		vmm_destroy_address_space(child_mm);
+		if (share_vm) mmput(child_mm); else vmm_destroy_address_space(child_mm);
 		return -1;
 	}
 	memset(child, 0, TASK_STRUCT_PAGES * 4096);
@@ -85,9 +92,10 @@ pid_t do_fork_ex(uintptr_t child_stack, uint64_t tls){
 	child->context.rsp = (uint64_t)f;
 	//初始化子任务并加入就绪队列
 	child->pid = AllocPid();
-	child->tgid = child->pid;
+	child->tgid = as_thread ? parent->tgid : child->pid;
 	child->state = TASK_READY;
-	child->parent = parent->pid;//记录父子关系
+	child->parent = as_thread ? 0 : parent->pid;//线程不参与父进程的waitpid
+	if((flags & CLONE_CHILD_CLEARTID) && ctid)child->clear_child_tid = (int*)ctid;//记录线程退出的futex地址
 	//子任务不继承跟踪/停止状态
 	child->ptracer = 0;
 	child->ptrace_opts = 0;
@@ -120,6 +128,7 @@ pid_t do_fork_ex(uintptr_t child_stack, uint64_t tls){
 	//继承挂载命名空间
 	child->fs_mntns = parent->fs_mntns;
 	if(child->fs_mntns)MntNsGet(child->fs_mntns);
+	memcpy(child->cg_path, parent->cg_path, sizeof(child->cg_path));//继承父进程的cgroup归属
 	//继承父进程文件描述符表
 	for (int i = 0; i < MAX_FD; i++) {
 		child->files[i] = parent->files[i];
@@ -128,6 +137,15 @@ pid_t do_fork_ex(uintptr_t child_stack, uint64_t tls){
 		if (child->files[i].used && child->files[i].anon) AnonGet(child->files[i].anon);//共享同一个匿名对象
 	}
 	SignalForkCopy(child, parent);//复制信号动作表
+	//写回子进程tid
+	if((flags & CLONE_PARENT_SETTID) && ptid){
+		int32_t tid = child->pid;
+		copy_to_user((void*)ptid, &tid, sizeof(tid));
+	}
+	if(flags & CLONE_VFORK){
+		child->vfork_parent = parent->pid;
+		parent->vfork_waiting = 1;
+	}
 	TaskListAdd(child);
 	sti();
 	return child->pid;
@@ -135,7 +153,7 @@ pid_t do_fork_ex(uintptr_t child_stack, uint64_t tls){
 
 //普通fork
 pid_t do_fork(void){
-	return do_fork_ex(0, 0);
+	return do_fork_ex(0, 0, 0, 0, 0);
 }
 
 long sys_fork(long a, long b, long c, long a4, long a5, long a6){
@@ -156,17 +174,30 @@ long sys_vfork(long a, long b, long c, long a4, long a5, long a6){
 	}
 	task_struct *child = TaskFind(pid);
 	if(child)child->vfork_parent = parent->pid;
-	while(parent->vfork_waiting)sleep_on(&parent->child_wq);
+	while(parent->vfork_waiting){
+		if(parent->sigpending & (1ULL << SIGKILL))UserTaskExit(128 + SIGKILL);//不能卡在内核里
+		sleep_on(&parent->child_wq);
+	}
 	return (long)pid;
 }
 
 //clone(2)
 long sys_clone(long flags, long child_stack, long ptid, long ctid, long tls, long a6){
-	(void)ctid; (void)a6;
+	(void)a6;
 	if(!current_task || !current_task->mm)return -ENOSYS;
+	task_struct *self = current_task;
 	uint64_t newtls = (flags & CLONE_SETTLS) ? (uint64_t)tls : 0;
-	pid_t pid = do_fork_ex((uintptr_t)child_stack, newtls);
-	if(pid < 0)return -EAGAIN;
+	pid_t pid = do_fork_ex((uint64_t)flags, (uintptr_t)child_stack, (uintptr_t)ptid, (uintptr_t)ctid, newtls);
+	if(pid < 0){
+		if(flags & CLONE_VFORK)self->vfork_waiting = 0;
+		return -EAGAIN;
+	}
+	//子进程还在用它自己的栈，父进程等它 exec/退出
+	if(flags & CLONE_VFORK)
+		while(self->vfork_waiting){
+			if(self->sigpending & (1ULL << SIGKILL))UserTaskExit(128 + SIGKILL);//不能卡在内核里
+			sleep_on(&self->child_wq);
+		}
 	if(flags & CLONE_PIDFD){
 		int pfd = AnonPidFdOpen((long)pid, 0);
 		if(pfd < 0)return -EAGAIN;

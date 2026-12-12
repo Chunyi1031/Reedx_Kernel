@@ -18,6 +18,8 @@
 
 #define PROC_BUF_MAX 3072//单个伪文件内容上限
 
+#define KERNEL_CMDLINE "root=/dev/nvme0n1p2 rw console=ttyS0\n"
+
 //伪文件的种类
 enum {
     PROC_K_ROOT = 0,  //根目录
@@ -383,8 +385,10 @@ static int proc_gen_cmdline(char *out, int cap, uint32_t pid){
 static int proc_gen_stat(char *out, int cap, uint32_t pid){
     task_struct *t = TaskFind((pid_t)pid);
     if(!t)return -ESRCH;
-    char state = (t->state == TASK_RUNNING || t->state == TASK_READY) ? 'R' : 'S';
-    int n = sprintf(out,"%d (%s) %c %d %d %d 0 -1 0 0 0 0 0 0 0 0 20 0 1 0 0 0 0 0",(int)t->pid, t->name, state, (int)t->parent, (int)t->pid, (int)t->pid);
+    char state = (t->state == TASK_RUNNING || t->state == TASK_READY) ? 'R' : (t->state == TASK_TERMINATED) ? 'Z' : 'S';
+    unsigned long long flags = t->mm ? 0ULL : (1ULL << 21);//PF_KTHREAD
+    int n = sprintf(out,"%d (%s) %c %d %d %d 0 -1 %llu 0 0 0 0 0 0 0 0 20 0 1 0 0 0 0 0",
+                    (int)t->pid, t->name, state, (int)t->parent, (int)t->pid, (int)t->pid, flags);
     for(int i = 25;i <= 52 && n < cap - 3;i ++)n += sprintf(out + n, " 0");
     return n;
 }
@@ -409,8 +413,11 @@ static int proc_gen_comm(char *out, int cap, uint32_t pid){
 }
 
 //cgroup归属
-static int proc_gen_cgroup(char *out, int cap){
-    return sprintf(out, "0::/\n");
+static int proc_gen_cgroup(char *out, int cap, uint32_t pid){
+    task_struct *t = TaskFind((pid_t)pid);
+    const char *p = (t && t->cg_path[0]) ? t->cg_path : "";
+    (void)cap;
+    return sprintf(out, "0::/%s\n", p);
 }
 
 //格式化一行资源限制
@@ -547,7 +554,7 @@ void ProcMountInfoConsumeFd(int fd){
 
 //内核命令行
 static int proc_gen_cmdline_root(char *out, int cap){
-    return sprintf(out, "root=/dev/nvme0n1p2 rw console=ttyS0\n");
+    return sprintf(out, KERNEL_CMDLINE);
 }
 
 // /proc/<pid>/fdinfo/<fd>内容
@@ -647,7 +654,7 @@ static int proc_gen(char *out, int cap, const proc_inode_info_t *ii){
         case PROC_K_STAT:    return proc_gen_stat(out, cap, ii->pid);
         case PROC_K_ENVIRON: return proc_gen_environ(out, cap);
         case PROC_K_COMM:    return proc_gen_comm(out, cap, ii->pid);
-        case PROC_K_CGROUP:  return proc_gen_cgroup(out, cap);
+        case PROC_K_CGROUP:  return proc_gen_cgroup(out, cap, ii->pid);
         case PROC_K_LIMITS:  return proc_gen_limits(out, cap);
         case PROC_K_OOM_SCORE_ADJ: return sprintf(out, "0\n");
         case PROC_K_OOM_SCORE:     return sprintf(out, "0\n");

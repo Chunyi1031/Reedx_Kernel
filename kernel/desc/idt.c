@@ -54,3 +54,9 @@ void set_trap_gate_ist(uint32_t vector, void *handler, uint8_t ist){
     pack_gate(&gate, GATE_TRAP, (uintptr_t)handler, DPL0, ist, __KERNEL_CS);
     write_idt_entry(idt_table, (int)vector, &gate);
 }
+//注册允许ring3触发的陷阱门
+void set_user_trap_gate(uint32_t vector, void *handler){
+    struct gate_desc gate;
+    pack_gate(&gate, GATE_TRAP, (uintptr_t)handler, DPL3, DEFAULT_IST, __KERNEL_CS);
+    write_idt_entry(idt_table, (int)vector, &gate);
+}

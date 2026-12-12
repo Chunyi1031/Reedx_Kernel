@@ -55,7 +55,7 @@ int AnonEventFd(uint32_t initval, int flags);//创建eventfd
 int AnonTimerFdCreate(int clockid, int flags);//创建timerfd
 int AnonTimerFdSetTime(int fd, uint64_t value_ns, uint64_t interval_ns, _Bool disarm, _Bool abstime);//装载/解除定时器
 int AnonTimerFdGetTime(int fd, uint64_t *value_ns, uint64_t *interval_ns);//查询剩余时间与间隔
-int AnonSignalFd(uint64_t kmask, int flags);//创建signalfd
+int AnonSignalFd(int fd, uint64_t kmask, int flags);//创建signalfd或原地更新掩码
 int AnonPidFdOpen(long pid, int flags);//打开一个指向进程的pidfd
 int AnonPidFdSignal(int fd, int sig);//通过pidfd给目标进程发信号
 long AnonPidFdPid(int fd);//取pidfd指向的进程号

@@ -320,9 +320,24 @@ void TaskExit(){
     SYSTEM_STOP();
 }
 
+//把同线程组的其它任务一并终止
+void TaskKillGroup(pid_t tgid, task_struct *except){
+    if(tgid <= 0)return;
+    static task_struct *sib[TASK_GROUP_MAX];
+    int n = TaskGetAll(sib, TASK_GROUP_MAX);
+    pid_t sender = except ? except->pid : 0;
+    for(int i = 0;i < n;i ++){
+        task_struct *t = sib[i];
+        if(!t || t == except)continue;
+        if(t->tgid != tgid)continue;
+        SignalSend(t, SIGKILL, SI_USER, sender, 0);
+    }
+}
+
 void TaskKill(task_struct* t){
     if(!t)return;
     if((t == kernel_task) || (t == idle_task))return;//不能杀死内核任务和idle任务
+    if(t->pid == 0 && !t->list.prev && !t->list.next)return;
     t->state = TASK_TERMINATED;//标记为终止
     if(t == current_task)schedule();//如果杀死的是当前任务，立即调度
     cli();
@@ -755,18 +770,22 @@ void schedule(){
     }
     //清理终止任务
     {
-        task_struct *dead[TASK_DEAD_MAX];
-        int ndead = 0;
-        struct list_node *pos, *tmp;
-        list_for_each_safe(pos, tmp, &task_list_head) {
-            task_struct *t = container_of(pos, task_struct, list);
-            if(t->state != TASK_TERMINATED)continue;
-            if(t == current_task)continue;//自己由退出路径收尾
-            task_struct *parent = (t->parent > 0) ? TaskFind(t->parent) : NULL;
-            if(parent && parent->state != TASK_TERMINATED)continue;
-            if(ndead < TASK_DEAD_MAX)dead[ndead ++] = t;
+        int guard = 0;
+        for(;;){
+            task_struct *victim = NULL;
+            struct list_node *pos;
+            list_for_each(pos, &task_list_head) {
+                task_struct *t = container_of(pos, task_struct, list);
+                if(t->state != TASK_TERMINATED)continue;
+                if(t == current_task)continue;//自己由退出路径收尾
+                task_struct *parent = (t->parent > 0) ? TaskFind(t->parent) : NULL;
+                if(parent && parent->state != TASK_TERMINATED)continue;
+                victim = t;
+                break;
+            }
+            if(!victim || guard ++ >= TASK_DEAD_MAX)break;
+            TaskKill(victim);//每轮重新查找,不能跨调度点持有指针
         }
-        for(int i = 0; i < ndead; i ++)TaskKill(dead[i]);
     }
 out:
     if(irq_was_enabled)sti();

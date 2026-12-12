@@ -10,8 +10,8 @@
 
 #include <types.h>
 
-//定时器中断调用: 唤醒所有超时的futex等待者
-void futex_timeout_check(void);
+void futex_timeout_check(void);//唤醒所有超时的futex等待者
+void FutexWakeAddr(uintptr_t uaddr, int nr);//唤醒指定用户地址上的最多nr个等待者
 
 //系统调用: int futex(int *uaddr, int futex_op, int val,
 //                    const struct timespec *timeout, int *uaddr2, int val3)

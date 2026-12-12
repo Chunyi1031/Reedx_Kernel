@@ -477,7 +477,10 @@ static _Bool ansi_feed(char c){
             if(g_ansi_acc > 9999)g_ansi_acc = 9999;
             return true;
         }
-        if(c == ';'){ ansi_param_push(); return true; }
+        if(c == ';' || c == ':'){
+            ansi_param_push();
+            return true;
+        }
         if(c == '?'){ g_ansi_priv = true; return true; }
         if(c == '!'){ g_ansi_bang = true; return true; }//CSI ! p = DECSTR软复位
         if(c == ' ' || c == '>' || c == '<' || c == '=')return true;//中间字节, 忽略

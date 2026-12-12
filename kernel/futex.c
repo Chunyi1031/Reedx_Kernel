@@ -13,6 +13,7 @@
 #include <klib.h>
 #include <mm/pmm.h>
 #include <spinlock.h>
+#include <signals.h>
 #include <futex.h>
 
 /*
@@ -109,12 +110,24 @@ static long futex_wait(uintptr_t key, uint32_t *uaddr, long val, const timespec_
         deadline = SYSTEM_TimerTicks + (ms + 9) / 10 + 1;
     }
     //挂队列并阻塞
+    if(SignalPending()){
+        spin_unlock_irqrestore(&q->lock, flags);
+        return -EINTR;
+    }
     current_task->futex_timedout = 0;
     current_task->wake_up_ticks = deadline;
+    current_task->wait_node.prev = NULL;
+    current_task->wait_node.next = NULL;
     futex_list_add_tail(&current_task->wait_node, &q->wq);
     current_task->state = TASK_BLOCKED;
     spin_unlock_irqrestore(&q->lock, flags);
     schedule();
+    //醒来后摘出等待队列并响应信号
+    spin_lock_irqsave(&q->lock, flags);
+    if(current_task->wait_node.next)futex_list_del(&current_task->wait_node);
+    current_task->wake_up_ticks = 0;
+    spin_unlock_irqrestore(&q->lock, flags);
+    if(SignalPending())return -EINTR;
     return current_task->futex_timedout ? -ETIMEDOUT : 0;
 }
 
@@ -136,6 +149,11 @@ static long futex_wake(uintptr_t key, long nr_wake){
     }
     spin_unlock_irqrestore(&q->lock, flags);
     return woken;
+}
+
+//唤醒指定用户地址上的最多nr个等待者
+void FutexWakeAddr(uintptr_t uaddr, int nr){
+    (void)futex_wake(uaddr, nr);
 }
 
 //定时器中断调用: 唤醒所有超时的futex等待者(置futex_timedout=1)

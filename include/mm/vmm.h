@@ -68,6 +68,7 @@ typedef struct mm_struct {
 
 mm_struct* vmm_create_address_space(void);//创建地址空间
 void mmget(mm_struct *mm);//增加引用计数
+void mmget_users(mm_struct *mm);//共享地址空间时增加用户计数与引用计数
 void mmput(mm_struct *mm);//减少引用计数
 void vmm_destroy_address_space(mm_struct *mm);//销毁地址空间
 /**

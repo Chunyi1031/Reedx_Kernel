@@ -17,6 +17,9 @@
 #include <mm/pmm.h>
 #include <mm/pgtables.h>
 
+//用户态异常是否打印完整现场
+#define USER_EXC_VERBOSE 0
+
 /* 异常名称表，与 INT_GATE_* 宏对应 */
 static const char *const exception_names[] = {
 	[0]  = "#DE Divide Error",
@@ -57,6 +60,7 @@ static const char *const exception_names[] = {
 static void __attribute__((noreturn)) user_exception_exit(int sig){
 	if(current_task && current_task->mm){
 		current_task->sig_exit = sig;
+		TaskKillGroup(current_task->tgid, current_task);//一个线程挂了整组都要退
 		UserTaskExit(128 + sig);
 	}
 	SYSTEM_STOP();
@@ -144,6 +148,11 @@ void exc_dispatch(exc_frame_t *f){
 			return;
 		}
 		if((cs & 3) == 3){
+			if(vector == INT_GATE_BP || vector == INT_GATE_DB){
+				SignalSend(current_task, SIGTRAP, 0, current_task->pid, 0);
+				SignalDeliverFromIRQ((uint64_t*)f);//异常帧与IRQ帧同布局
+				return;
+			}
 			//用户态异常
 			user_fault_report(exception_names[vector], f, f->errcode, false, 0);
 			user_exception_exit(exc_to_signal(vector));
@@ -233,31 +242,67 @@ static void user_fault_report(const char *what, exc_frame_t *f, uint64_t error_c
 	uintptr_t rip = (uintptr_t)f->rip;
 	int pid = current_task ? (int)current_task->pid : -1;
 	const char *comm = (current_task && current_task->name[0]) ? current_task->name : "?";
+	early_printk("\033[0;33m");//黄色标注异常现场
 	if(have_cr2)
-		early_printk("%s [USER] pid=%d(%s) ec=%X RIP=%p CS=%X RSP=%p CR2=%p\n",
-		             what, pid, comm, (int)error_code, (void*)rip, (int)f->cs, (void*)f->rsp, (void*)cr2);
+		early_printk("%s [USER] pid=%d(%s) ec=%X RIP=%p CR2=%p\n",
+		             what, pid, comm, (int)error_code, (void*)rip, (void*)cr2);
 	else
-		early_printk("%s [USER] pid=%d(%s) ec=%X RIP=%p CS=%X RSP=%p\n",
-		             what, pid, comm, (int)error_code, (void*)rip, (int)f->cs, (void*)f->rsp);
+		early_printk("%s [USER] pid=%d(%s) ec=%X RIP=%p\n",
+		             what, pid, comm, (int)error_code, (void*)rip);
+	{
+		vm_area_t *rv = (current_task && current_task->mm) ? find_vma(current_task->mm, rip) : NULL;
+		vm_area_t *cv = (have_cr2 && current_task && current_task->mm) ? find_vma(current_task->mm, cr2) : NULL;
+		if(rv)early_printk("  rip[%p,%p) fl=%lx", (void*)rv->vm_start, (void*)rv->vm_end, rv->vm_flags);
+		else  early_printk("  rip none");
+		if(have_cr2){
+			if(cv)early_printk("  cr2[%p,%p) fl=%lx", (void*)cv->vm_start, (void*)cv->vm_end, cv->vm_flags);
+			else  early_printk("  cr2 none");
+		}
+		early_printk("\n");
+	}
+#if USER_EXC_VERBOSE
 	early_printk("  RAX=%p RBX=%p RCX=%p RDX=%p RSI=%p RDI=%p RBP=%p\n",
 	             (void*)f->rax, (void*)f->rbx, (void*)f->rcx, (void*)f->rdx,
 	             (void*)f->rsi, (void*)f->rdi, (void*)f->rbp);
 	early_printk("  R8=%p R9=%p R10=%p R11=%p R12=%p R13=%p R14=%p R15=%p\n",
 	             (void*)f->r8, (void*)f->r9, (void*)f->r10, (void*)f->r11,
 	             (void*)f->r12, (void*)f->r13, (void*)f->r14, (void*)f->r15);
-	if(current_task && current_task->mm){
-		vm_area_t *rv = find_vma(current_task->mm, rip);
-		if(rv)early_printk("  RIPvma [%p,%p) fl=%lx pgoff=%lx\n",
-		                   (void*)rv->vm_start, (void*)rv->vm_end, rv->vm_flags, rv->vm_pgoff);
-		else early_printk("  RIP not in any vma\n");
+	{
+		uint64_t w = 0;
+		if(copy_from_user(&w, (void*)rip, sizeof(w)) == 0)
+			early_printk("  RIP[%p]=%llx\n", (void*)rip, (unsigned long long)w);
+		if(current_task)
+			early_printk("  sigpend=%llx sigmask=%llx insys=%d\n",
+			             (unsigned long long)current_task->sigpending,
+			             (unsigned long long)current_task->sigmask,
+			             current_task->ptrace_insys);
 	}
+	if(rip >= 16){
+		uint64_t w[3] = {0,0,0};
+		if(copy_from_user(w, (void*)(rip - 16), sizeof(w)) == 0)
+			early_printk("  RIP[-16..+8]=%llx %llx %llx\n",
+			             (unsigned long long)w[0], (unsigned long long)w[1],
+			             (unsigned long long)w[2]);
+	}
+	if(current_task && current_task->mm){
+		mm_struct *mm = current_task->mm;
+		early_printk("  mm code=[%p,%p) stack=%p vm=%llu\n",
+		             (void*)mm->start_code, (void*)mm->end_code, (void*)mm->start_stack,
+		             (unsigned long long)mm->total_vm);
+	}
+#endif
+	early_printk("\033[0m");
 }
 
 void interrupt_PF(exc_frame_t *f){
 	uint64_t fault_addr = read_cr2();
 	uint64_t error_code = f->errcode;
+	uint64_t *fault_pte = NULL;
+	if(current_task && current_task->mm)
+		fault_pte = (uint64_t*)get_pte((uintptr_t)current_task->mm->pgd, fault_addr & PAGE_MASK, 0, 0);
+	_Bool pte_present = (fault_pte && ((*fault_pte) & PTE_PRESENT)) ? true : false;
 	//一次缺页只处理一次
-	if (!(error_code & PF_ERR_PRESENT) && !(error_code & PF_ERR_RSVD)) {
+	if (!pte_present && !(error_code & PF_ERR_RSVD)) {
 		if (current_task && current_task->mm) {
 			vm_area_t *vma = find_vma(current_task->mm, fault_addr);
 			if (vma) {
@@ -292,7 +337,7 @@ void interrupt_PF(exc_frame_t *f){
 						Pmm_Free(paddr, 1);
 						goto pf_error;
 					}
-					if((vma->vm_flags & VM_WRITE) || (priv_file && (error_code & PF_ERR_WRITE)))flags |= PTE_COW;//页先只读并打COW标记,写时复制成匿名页
+					flags |= PTE_COW;//页先只读并打COW标记,写时复制成匿名页
 				} else {
 					if (vma->vm_flags & VM_WRITE) flags |= PTE_WRITABLE;
 				}
@@ -322,7 +367,7 @@ void interrupt_PF(exc_frame_t *f){
 		}
 	}
 	//写时复制
-	if ((error_code & PF_ERR_PRESENT) && (error_code & PF_ERR_WRITE)) {
+	if (pte_present && (error_code & PF_ERR_WRITE)) {
 		if (current_task && current_task->mm && fault_addr < USER_VADDR_MAX) {
 			vm_area_t *vma = find_vma(current_task->mm, fault_addr);
 			_Bool cow_page = false;
@@ -333,6 +378,12 @@ void interrupt_PF(exc_frame_t *f){
 			if (vma) {
 				uintptr_t *cow_pte = (uintptr_t*)get_pte((uintptr_t)current_task->mm->pgd, fault_addr & PAGE_MASK, 0, 0);
 				if (cow_pte && ((*cow_pte) & PTE_PRESENT) && ((*cow_pte) & PTE_COW)) cow_page = true;
+				//私有文件映射的只读页
+				if (cow_pte && ((*cow_pte) & PTE_PRESENT) && !((*cow_pte) & PTE_WRITABLE) &&
+				   !((*cow_pte) & PTE_COW) && vma->vm_file && !(vma->vm_flags & VM_SHARED)){
+					*cow_pte |= PTE_COW;
+					cow_page = true;
+				}
 			}
 			if (vma && ((vma->vm_flags & VM_WRITE) || cow_page)) {
 				if (do_wp_page(current_task->mm, fault_addr) == 0)return;
@@ -352,11 +403,6 @@ void interrupt_PF(exc_frame_t *f){
 		}
 	}
 pf_error:
-	if((error_code & PF_ERR_USER) && current_task && current_task->mm){
-		vm_area_t *v = find_vma(current_task->mm, fault_addr);
-		if(v)early_printk("  PF: CR2 in vma [%p,%p) fl=%lx\n", (void*)v->vm_start, (void*)v->vm_end, v->vm_flags);
-		else early_printk("  PF: CR2 not in any vma\n");
-	}
 	//用户态缺页且无法处理=
 	if((error_code & PF_ERR_USER) || (fault_addr < USER_VADDR_MAX && current_task && current_task->mm && find_vma(current_task->mm, fault_addr) != NULL)){
 		user_fault_report(exception_names[INT_GATE_PF], f, error_code, true, fault_addr);
@@ -401,4 +447,6 @@ void setup_exceptions(void){
 	set_trap_gate(INT_GATE_GP,int_13_handler);
 	set_trap_gate(INT_GATE_PF,int_14_handler);
     set_trap_gate_ist(INT_GATE_DF, exc_entries_start + INT_GATE_DF * 16, DF_IST);
+    set_user_trap_gate(INT_GATE_BP, exc_entries_start + INT_GATE_BP * 16);
+    set_user_trap_gate(INT_GATE_DB, exc_entries_start + INT_GATE_DB * 16);
 }

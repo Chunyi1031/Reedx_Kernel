@@ -233,12 +233,22 @@ static int64_t sf_read(anon_obj_t *o, char *buf, uint64_t len){
 
 static const anon_ops_t g_sf_ops = { .read = sf_read, .poll = sf_poll };
 
-//创建 signalfd
-int AnonSignalFd(uint64_t kmask, int flags){
+#define SFD_NONBLOCK_FLAG 0x800   //非阻塞
+#define SFD_CLOEXEC_FLAG  0x80000 //exec时关闭
+
+//创建signalfd,fd>=0时原地更新已有对象的掩码
+int AnonSignalFd(int fd, uint64_t kmask, int flags){
+    if(fd >= 0){
+        signalfd_obj_t *old = (signalfd_obj_t*)AnonFromFd(fd);
+        if(!old || old->hdr.kind != ANON_SIGNALFD)return -EBADF;
+        old->mask = kmask;
+        PollWakeAll();
+        return fd;
+    }
     signalfd_obj_t *s = (signalfd_obj_t*)AnonAlloc(ANON_SIGNALFD, &g_sf_ops, sizeof(*s));
     if(!s)return -ENOMEM;
     s->mask = kmask;
-    return AnonInstallFd(s, flags & 1);
+    return AnonInstallFd(s, (int)(flags & (SFD_NONBLOCK_FLAG | SFD_CLOEXEC_FLAG)));
 }
 
 //---- pidfd ----

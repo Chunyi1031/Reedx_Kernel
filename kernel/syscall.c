@@ -413,7 +413,7 @@ static long sys_pwrite64(long fd, long buf, long count, long off, long a5, long 
 static long sys_rt_sigprocmask(long how, long set, long oldset, long sigsetsize, long a5, long a6){
 	(void)a5; (void)a6;
 	if(!current_task)return -ENOSYS;
-	if(sigsetsize != 8)return -EINVAL;
+	(void)sigsetsize;//内核只读前8字节
 	uint64_t old = current_task->sigmask;
 	if(oldset){
 		uint64_t ou = SIGSET_TO_USER(old);//内核掩码转成用户位图
@@ -2917,6 +2917,7 @@ void UserTaskExit(long status){
 		if(current_task->clear_child_tid){
 			uint32_t zero = 0;
 			copy_to_user(current_task->clear_child_tid, &zero, sizeof(zero));
+			FutexWakeAddr((uintptr_t)current_task->clear_child_tid, 0x7FFFFFFF);//唤醒pthread_join
 		}
 		TTY_TermRestoreOnExit(current_task->pid);//改过终端模式就把它恢复回来
 		for(int i = 0; i < MAX_FD; i++)fd_close_one(i);//关闭所有打开的文件描述符
@@ -2944,8 +2945,19 @@ static long sys_exit(long status, long b, long c, long a4, long a5, long a6){
  * void exit_group(int status)
  * 退出整个线程组
  */
-static long sys_exit_group(long status, long b, long c, long a4, long a5, long a6){
+static long __attribute__((noreturn)) sys_exit_group(long status, long b, long c, long a4, long a5, long a6){
 	(void)b; (void)c; (void)a4; (void)a5; (void)a6;
+	task_struct *self = current_task;
+	if(self){
+		static task_struct *sib[TASK_GROUP_MAX];
+		int n = TaskGetAll(sib, TASK_GROUP_MAX);
+		for(int i = 0;i < n;i ++){
+			task_struct *t = sib[i];
+			if(!t || t == self)continue;
+			if(t->tgid != self->tgid)continue;
+			SignalSend(t, SIGKILL, SI_USER, self->pid, 0);
+		}
+	}
 	do_exit(status);
 }
 
@@ -2956,7 +2968,7 @@ static long sys_exit_group(long status, long b, long c, long a4, long a5, long a
 static long sys_getpid(long a, long b, long c, long a4, long a5, long a6){
 	(void)a; (void)b; (void)c; (void)a4; (void)a5; (void)a6;
 	if (!current_task) return -1;
-	return (long)current_task->pid;
+	return (long)current_task->tgid;//线程返回线程组号
 }
 
 /*
@@ -2966,6 +2978,11 @@ static long sys_getpid(long a, long b, long c, long a4, long a5, long a6){
 static long sys_getppid(long a, long b, long c, long a4, long a5, long a6){
 	(void)a; (void)b; (void)c; (void)a4; (void)a5; (void)a6;
 	if(!current_task)return 0;
+	//线程自身没有父进程记录, 回落到线程组组长
+	if(current_task->parent <= 0 && current_task->tgid != current_task->pid){
+		task_struct *g = TaskFind(current_task->tgid);
+		if(g)return (long)g->parent;
+	}
 	return (long)current_task->parent;
 }
 
@@ -3175,7 +3192,7 @@ long sys_waitpid(long pid, long wstatus, long options, long a4, long a5, long a6
 	if(child_pid == 0 || child_pid < -1)return -EINVAL;
 	task_struct *zombie;
 	for(;;){
-		if(child_pid <= 0 && !TaskHasChild(current_task->pid))return -ECHILD;
+		if(child_pid <= 0 && !TaskHasChild(current_task->pid) && !PtraceHasTracee(current_task->pid))return -ECHILD;
 		//0.tracer正在等子进程的ptrace停止事件
 		{
 			task_struct *st = PtraceFindStopped(current_task->pid, child_pid);
@@ -3201,9 +3218,11 @@ long sys_waitpid(long pid, long wstatus, long options, long a4, long a5, long a6
 		zombie = TaskFindZombie(current_task->pid, child_pid);
 		if(zombie)break;
 		//2.指定子进程不存在则报错
-		if(child_pid > 0 && !TaskFindChild(current_task->pid, child_pid))return -ECHILD;
+		if(child_pid > 0 && !TaskFindChild(current_task->pid, child_pid) && !PtraceHasTracee(current_task->pid))return -ECHILD;
 		//3.WNOHANG:不阻塞
 		if(options & WNOHANG)return 0;
+		//已被要求致命终止就不能再睡下去
+		if(current_task->sigpending & (1ULL << SIGKILL))UserTaskExit(128 + SIGKILL);
 		//4.挂到当前任务的子进程等待队列
 		wait_queue_head_t *wq = &current_task->child_wq;
 		current_task->wait_node.prev = wq->prev;
@@ -3263,6 +3282,8 @@ static long sys_waitid(long idtype, long id, long infop, long options, long rusa
 		zombie = TaskFindZombie(current_task->pid, child_pid);
 		if(zombie)break;
 		if(child_pid > 0 && !TaskFindChild(current_task->pid, child_pid))return -ECHILD;
+		//已被要求致命终止就不能再睡下去
+		if(current_task->sigpending & (1ULL << SIGKILL))UserTaskExit(128 + SIGKILL);
 		if(options & WNOHANG){
 			//没有子进程可回收:按 Linux 语义返回 0 并把 siginfo 清零
 			if(infop){
@@ -3482,7 +3503,7 @@ long syscall_dispatch(long num, long a1, long a2, long a3, long a5, long a6){
    PtraceSyscallEntry(num, a1, a2, a3, a4, a5, a6);//被跟踪时可能在入口停下
    long ret = fn(a1, a2, a3, a4, a5, a6);//调用处理函数
    PtraceSyscallExit(ret);//被跟踪时可能在出口停下
-	JobStopWait();//被SIGSTOP停住时阻塞在这里
+   JobStopWait();//被SIGSTOP停住时阻塞在这里
 	return ret;
 }
 
@@ -3768,13 +3789,13 @@ static long sys_timerfd_gettime(long fd, long curv, long a3, long a4, long a5, l
  * 创建signalfd
  */
 static long sys_signalfd4(long fd, long mask, long sizemask, long flags, long a5, long a6){
-	(void)fd; (void)a5; (void)a6;
+	(void)a5; (void)a6;
 	if(!mask)return -EINVAL;
 	if(sizemask < 8)return -EINVAL;
 	uint64_t um = 0;
 	if(copy_from_user(&um, (void*)mask, sizeof(um)))return -EFAULT;
 	if(!current_task)return -EBADF;
-	return AnonSignalFd(SIGSET_FROM_USER(um), (int)flags);
+	return AnonSignalFd((int)fd, SIGSET_FROM_USER(um), (int)flags);
 }
 
 /*

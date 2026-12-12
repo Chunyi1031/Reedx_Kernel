@@ -52,6 +52,8 @@ typedef struct semaphore {
 	spinlock_t lock;//保护信号量的自旋锁
 } semaphore_t;
 
+#define CG_PATH_MAX 96 //cgroup路径最长长度
+#define TASK_GROUP_MAX 256 //一次抽取的线程组任务数上限
 typedef struct task_struct {
     task_context_t      context;    //线程上下文
     pid_t               pid;        //进程ID
@@ -103,6 +105,7 @@ typedef struct task_struct {
     struct path fs_cwd;             //当前工作目录
     struct path fs_root;            //根目录
     struct mnt_namespace *fs_mntns; //挂载命名空间
+    char                cg_path[CG_PATH_MAX];//所属cgroup路径
     fs_file_t           files[MAX_FD];//文件描述符表(0/1/2保留stdin/out/err)
 } task_struct;
 
@@ -268,6 +271,13 @@ void schedule();//调度函数
  * @author Liu Chunyi
  */
 void TaskKill(task_struct* t);
+
+/**
+ * @brief 把同线程组的其它任务一并终止
+ * @param tgid   线程组号
+ * @param except 不杀的任务(通常是自己)
+ */
+void TaskKillGroup(pid_t tgid, task_struct *except);
 /**
  * @brief 创建内核线程
  * @param entry 线程入口函数

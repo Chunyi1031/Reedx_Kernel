@@ -58,6 +58,7 @@ struct ksocket {
     int         flags;
     ksocket_t  *peer;      //已连接的对端
     _Bool       peer_eof;  //对端已关闭写方向
+    _Bool       peer_gone; //对端已完全消失
     _Bool       shut_rd;   //本端已关闭读方向
     _Bool       shut_wr;   //本端已关闭写方向
     //接收环形缓冲
@@ -143,7 +144,7 @@ static short sk_poll(anon_obj_t *o, short want){
     if(s->peer_eof && (s->type != SOCK_DGRAM))rv |= FSPOLL_IN;
     if(s->peer && (sk_free(s->peer) > 0))rv |= FSPOLL_OUT;
     if(s->type == SOCK_DGRAM && s->state == SS_CONNECTED)rv |= FSPOLL_OUT;
-    if(!s->peer && (s->state == SS_CONNECTED) && (s->type != SOCK_DGRAM))rv |= FSPOLL_HUP;
+    if(s->peer_gone && (s->type != SOCK_DGRAM))rv |= FSPOLL_OUT | FSPOLL_HUP | FSPOLL_ERR;
     return rv;
 }
 
@@ -311,6 +312,7 @@ static int64_t sk_read(anon_obj_t *o, char *buf, uint64_t len){
         if(s->type == SOCK_DGRAM)return -EAGAIN;
         if(s->peer_eof || !s->peer)return 0;
         if(s->nonblock)return -EAGAIN;
+        if(PollWait(-1) == POLL_WAIT_INTR)return -EINTR;
     }
 }
 
@@ -421,6 +423,7 @@ static void sk_release(anon_obj_t *o){
         s->pending[i] = NULL;
         if(c->peer){
             c->peer->peer_eof = true;
+            c->peer->peer_gone = true;
             c->peer->peer = NULL;
             if(c->peer->state == SS_CONNECTED)c->peer->state = SS_UNCONNECTED;
             c->peer = NULL;
@@ -432,6 +435,7 @@ static void sk_release(anon_obj_t *o){
     //通知对端EOF
     if(s->peer){
         s->peer->peer_eof = true;
+        s->peer->peer_gone = true;
         s->peer->peer = NULL;
         if(s->peer->state == SS_CONNECTED)s->peer->state = SS_UNCONNECTED;
         s->peer = NULL;
@@ -764,6 +768,7 @@ int SockShutdown(int fd, int how){
         if(s->peer){
             s->peer->peer_eof = true;//对端读到EOF
             if(how == KSHUT_RDWR){
+                s->peer->peer_gone = true;
                 s->peer->peer = NULL;
                 s->peer->state = SS_UNCONNECTED;
                 s->peer = NULL;

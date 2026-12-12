@@ -18,7 +18,7 @@
 #include <mm/pmm.h>
 #include <mm/vmm.h>
 
-#define MAX_SIG 32
+#define MAX_SIG 64//信号编号上限
 
 #define FRAME_SLOT(n) (*(uint64_t*)(user_kernel_stack_top - 128 + (uint64_t)(n) * 8))//syscall返回帧槽位
 
@@ -90,7 +90,7 @@ static int sig_deliverable(task_struct *t, int sig){
 int SignalPending(void){
 	task_struct *t = current_task;
 	if(!t || !t->mm || !t->sigpending)return 0;
-	uint64_t pend = t->sigpending & ~t->sigmask;
+	uint64_t pend = t->sigpending & (~t->sigmask | (1ULL << SIGKILL) | (1ULL << SIGSTOP));
 	for(int sig = 1; sig < MAX_SIG; sig++){
 		if(!(pend & (1ULL << sig)))continue;
 		if(sig_deliverable(t, sig))return 1;
@@ -232,6 +232,17 @@ static void sig_build_frame(task_struct *t, int sig, k_sigaction_t *act, const u
 	t->sigmask |= (1ULL << sig) | SIGSET_FROM_USER(act->mask);
 }
 
+static void sig_default_action(task_struct *t, int sig){
+	switch(sig){
+	case SIGCHLD: case SIGURG: case SIGWINCH: case SIGCONT:
+		return;//默认忽略
+	default:
+		t->sig_exit = sig;
+		TaskKillGroup(t->tgid, t);//同组的其它线程一并终止
+		UserTaskExit(128 + sig);
+	}
+}
+
 //系统调用返回用户前投递待处理信号(ret=本次系统调用返回值)
 void SignalDeliverUser(long ret){
 	task_struct *t = current_task;
@@ -239,7 +250,8 @@ void SignalDeliverUser(long ret){
 	for(int sig = 1; sig < MAX_SIG; sig++){
 		uint64_t bit = 1ULL << sig;
 		if(!(t->sigpending & bit))continue;
-		if(t->sigmask & bit)continue;
+		//SIGKILL/SIGSTOP不可屏蔽
+		if(sig != SIGKILL && sig != SIGSTOP && (t->sigmask & bit))continue;
 		if(!sig_deliverable(t, sig)){
 			if(t->pid != 1)t->sigpending &= ~bit;//init的信号不被丢弃, 留给sigtimedwait取走
 			continue;
@@ -249,9 +261,8 @@ void SignalDeliverUser(long ret){
 		uint64_t h = SIG_DFL;
 		if(sig != SIGKILL && sig != SIGSTOP && a)h = a->handler;
 		if(h == SIG_DFL){
-			//默认动作: 终止(记录信号, wait状态编码)
-			t->sig_exit = sig;
-			UserTaskExit(128 + sig);
+			sig_default_action(t, sig);
+			continue;
 		}
 		//从syscall返回帧取用户上下文快照
 		uregs_snapshot_t s;
@@ -284,7 +295,8 @@ void SignalDeliverFromIRQ(uint64_t *frame){
 	for(int sig = 1; sig < MAX_SIG; sig++){
 		uint64_t bit = 1ULL << sig;
 		if(!(t->sigpending & bit))continue;
-		if(t->sigmask & bit)continue;
+		//SIGKILL/SIGSTOP不可屏蔽
+		if(sig != SIGKILL && sig != SIGSTOP && (t->sigmask & bit))continue;
 		if(!sig_deliverable(t, sig)){
 			if(t->pid != 1)t->sigpending &= ~bit;//init的信号不被丢弃, 留给sigtimedwait取走
 			continue;
@@ -294,8 +306,8 @@ void SignalDeliverFromIRQ(uint64_t *frame){
 		uint64_t hl = SIG_DFL;
 		if(sig != SIGKILL && sig != SIGSTOP && a)hl = a->handler;
 		if(hl == SIG_DFL){
-			t->sig_exit = sig;
-			UserTaskExit(128 + sig);
+			sig_default_action(t, sig);
+			continue;
 		}
 		//从IRQ栈帧取用户上下文快照
 		uregs_snapshot_t s;
@@ -342,8 +354,8 @@ long SignalReturn(void){
 
 //rt_sigaction: 存/取信号动作表项
 long SignalDoSigaction(long signum, long act, long oldact, long sigsetsize){
+	(void)sigsetsize;
 	if(!current_task)return -ENOSYS;
-	if(sigsetsize != 8)return -EINVAL;
 	if(signum <= 0 || signum >= MAX_SIG)return -EINVAL;
 	k_sigaction_t *tbl = (k_sigaction_t*)current_task->sigacts;
 	if(act && !tbl){
@@ -370,11 +382,11 @@ long SignalDoSigaction(long signum, long act, long oldact, long sigsetsize){
 //rt_sigtimedwait: 取走set中一个已挂起的信号并回报siginfo; timeout为空表示一直等
 long SignalDoSigtimedwait(long uset, long uinfo, long utimeout, long sigsetsize){
 	if(!current_task || !uset)return -EINVAL;
-	if(sigsetsize != 8)return -EINVAL;
+	(void)sigsetsize;//内核只读前8字节
 	uint64_t set;
 	if(copy_from_user(&set, (void*)uset, 8))return -EFAULT;
 	set = SIGSET_FROM_USER(set);//用户位图转成内核掩码
-	set &= (1ULL << MAX_SIG) - 1;//KILL/STOP之外的有效位
+	set &= ~0ULL;
 	int has_timeout = utimeout != 0;
 	uint64_t deadline = 0;
 	if(has_timeout){
@@ -425,10 +437,11 @@ void SignalForkCopy(task_struct *child, task_struct *parent){
 	}
 }
 
-//exec: 处理函数复位为默认(SIG_IGN保留), 待投递信号保留
+//exec: 处理函数复位为默认(SIG_IGN保留), 屏蔽字清空, 待投递信号保留
 void SignalExecReset(task_struct *t){
 	if(!t)return;
 	t->sigpending &= ~(1ULL << 1);
+	t->sigmask = 0;
 	if(!t->sigacts)return;
 	k_sigaction_t *tbl = (k_sigaction_t*)t->sigacts;
 	for(int i = 0; i < MAX_SIG; i++){
