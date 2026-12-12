@@ -1248,11 +1248,11 @@ void FsFillStatFs(struct super_block *sb, kstatfs_t *st){
     st->f_type    = sb ? (long)sb->s_magic : 0x01021994L;
     st->f_bsize   = 4096;
     st->f_frsize  = 4096;
-    st->f_blocks  = 4096;
-    st->f_bfree   = 2048;
-    st->f_bavail  = 2048;
-    st->f_files   = 4096;
-    st->f_ffree   = 2048;
+    st->f_blocks  = 1048576;//4G
+    st->f_bfree   = 786432;//3G
+    st->f_bavail  = 786432;
+    st->f_files   = 1048576;
+    st->f_ffree   = 786432;
     st->f_namelen = 255;
 }
 

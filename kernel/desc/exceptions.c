@@ -242,7 +242,9 @@ static void user_fault_report(const char *what, exc_frame_t *f, uint64_t error_c
 	uintptr_t rip = (uintptr_t)f->rip;
 	int pid = current_task ? (int)current_task->pid : -1;
 	const char *comm = (current_task && current_task->name[0]) ? current_task->name : "?";
+#if USER_EXC_VERBOSE
 	early_printk("\033[0;33m");//黄色标注异常现场
+#endif
 	if(have_cr2)
 		early_printk("%s [USER] pid=%d(%s) ec=%X RIP=%p CR2=%p\n",
 		             what, pid, comm, (int)error_code, (void*)rip, (void*)cr2);
@@ -290,8 +292,8 @@ static void user_fault_report(const char *what, exc_frame_t *f, uint64_t error_c
 		             (void*)mm->start_code, (void*)mm->end_code, (void*)mm->start_stack,
 		             (unsigned long long)mm->total_vm);
 	}
-#endif
 	early_printk("\033[0m");
+#endif
 }
 
 void interrupt_PF(exc_frame_t *f){
@@ -403,7 +405,7 @@ void interrupt_PF(exc_frame_t *f){
 		}
 	}
 pf_error:
-	//用户态缺页且无法处理=
+	//用户态缺页且无法处理
 	if((error_code & PF_ERR_USER) || (fault_addr < USER_VADDR_MAX && current_task && current_task->mm && find_vma(current_task->mm, fault_addr) != NULL)){
 		user_fault_report(exception_names[INT_GATE_PF], f, error_code, true, fault_addr);
 		user_exception_exit(SIGSEGV);

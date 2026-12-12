@@ -32,6 +32,7 @@ void TTY_Clear();
 /*DeepSeek-V4.1-Flash*/
 void TTY_PrintColor(const char *str,uint32_t fg,uint32_t bg);
 _Bool TTY_ReadReady(void);//终端输入是否就绪(供poll判定POLLIN)
+void TTY_ResetScreen(void);//清屏并复位光标与滚动区
 
 typedef struct {
     uint32_t iflag, oflag, cflag, lflag;

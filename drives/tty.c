@@ -186,6 +186,28 @@ static void tty_move_cells(int row,int dst_col,int src_col,int count){
 static int g_scroll_top = 0;
 static int g_scroll_bot = -1;
 
+static char g_resp[96];
+static int  g_resp_len = 0;
+static int  g_resp_pos = 0;
+
+//追加一段应答字节
+static void tty_resp_put(const char *s,int n){
+    if(n <= 0)return;
+    if(g_resp_len + n > (int)sizeof(g_resp)){
+        g_resp_len = 0;
+        g_resp_pos = 0;
+        if(n > (int)sizeof(g_resp))return;
+    }
+    memcpy(g_resp + g_resp_len, s, (size_t)n);
+    g_resp_len += n;
+}
+
+//丢弃未读应答
+static void tty_resp_drop(void){
+    g_resp_len = 0;
+    g_resp_pos = 0;
+}
+
 //滚动区域的下边界(行号)
 static int tty_bot_row(void){
     int last = (int)tty_rows() - 1;
@@ -372,6 +394,14 @@ static void ansi_csi_dispatch(char final){
     }
     case 's': g_ansi_save_col = TTY_PrintCol; g_ansi_save_row = TTY_PrintRow; g_ansi_saved = true; break;
     case 'u': if(g_ansi_saved)ansi_cursor_set(g_ansi_save_col,g_ansi_save_row); break;
+    case 'n':{
+        if(g_ansi_np > 0 && g_ansi_p[0] == 6){
+            char rb[24];
+            int rn = sprintf(rb,"\033[%u;%uR",(unsigned)TTY_PrintRow + 1,(unsigned)TTY_PrintCol + 1);
+            tty_resp_put(rb,rn);
+        }
+        break;
+    }
     case 'P':{
         int n2 = a0, c = TTY_PrintCol;
         if(c + n2 > (int)tty_cols())n2 = (int)tty_cols() - c;
@@ -590,36 +620,7 @@ static void tty_put_char(const char c,uint32_t color){
     TTY_PrintCol ++;//记录打印位置
 }
 
-static char g_dsr_seq[4];
-static int  g_dsr_len = 0;
-
-static void tty_dsr_feed(uint8_t c){
-    if(g_dsr_len == 0){
-        if(c == 0x1B){ g_dsr_seq[0] = (char)c; g_dsr_len = 1; }
-        return;
-    }
-    if(g_dsr_len == 1 && c == '['){
-        g_dsr_seq[1] = (char)c;
-        g_dsr_len = 2;
-        return;
-    }
-    if(g_dsr_len == 2 && c == '6'){
-        g_dsr_seq[2] = (char)c;
-        g_dsr_len = 3;
-        return; 
-    }
-    if(g_dsr_len == 3 && c == 'n'){
-        g_dsr_len = 0;
-        char buf[20];
-        int n = sprintf(buf,"\033[%u;%uR",(unsigned)TTY_PrintRow + 1,(unsigned)TTY_PrintCol + 1);
-        if(n > 0)Kbd_Push(buf,n);
-        return;
-    }
-    g_dsr_len = 0;
-}
-
 void TTY_PrintChar(const char c,uint32_t color){
-    tty_dsr_feed((uint8_t)c);//检测ESC[6n并代终端应答
     SerialWriteChar(SERIAL_COM1,c);
     if(!TTY_ScreenEnabled)return;
     tty_cursor_erase();//光标马上要挪了, 先擦掉
@@ -648,6 +649,16 @@ void TTY_Clear(){
     fillRect(0,0,SYSTEM_ScreenInfo.Width,SYSTEM_ScreenInfo.Height,TTY_EffectiveBg());
     g_cur_on = false;
     tty_cursor_draw(TTY_EffectiveFg(CurrentConsoleStyle.TextColor),TTY_EffectiveBg());
+}
+
+//清屏并复位光标与滚动区
+void TTY_ResetScreen(void){
+    g_scroll_top = 0;
+    g_scroll_bot = -1;
+    TTY_PrintCol = 0;
+    TTY_PrintRow = 0;
+    tty_resp_drop();
+    TTY_Clear();
 }
 
 /*DeepSeek-V4.1-Flash*/
@@ -784,6 +795,15 @@ static long tty_term_read(char *kbuf, long count){
     int ccount = (int)(count < TTY_LINE_MAX ? count : TTY_LINE_MAX);
     if(ccount <= 0)return 0;
     g_tty_fg_pid = current_task ? current_task->pid : 0;//记住前台任务
+    //应答字节优先返回
+    if(g_resp_pos < g_resp_len){
+        int avail = g_resp_len - g_resp_pos;
+        int rn = avail < ccount ? avail : ccount;
+        memcpy(kbuf, g_resp + g_resp_pos, (size_t)rn);
+        g_resp_pos += rn;
+        if(g_resp_pos >= g_resp_len)g_resp_len = g_resp_pos = 0;
+        return rn;
+    }
     //非规范模式: 单键直返
     if(!(g_tty_term.lflag & TTY_ICANON)){
         char c;
@@ -936,6 +956,7 @@ void TTY_TermImport2(const void *src){
 
 //终端输入是否可读
 _Bool TTY_ReadReady(void){
+    if(g_resp_pos < g_resp_len)return true;
     if(g_line_len > 0)return true;
     if(g_tty_intr_pending)return true;
     if(!(g_tty_term.lflag & TTY_ICANON))return Kbd_Available() > 0;

@@ -1790,6 +1790,7 @@ static long sys_ioctl(long fd, long request, long arg, long a4, long a5, long a6
 	}
 	case 0x4B45:return 0;        //KDSKBMODE: 接受并忽略
 	case 0x5606:case 0x5607:return 0;//VT_ACTIVATE / VT_WAITACTIVE
+	case 0x5608:TTY_ResetScreen();return 0;//VT_DISALLOCATE: 清屏并复位光标
 	case TTY_TIOCGWINSZ:{
 		struct tty_winsize ws;
 		TTY_GetWinsize(&ws);
