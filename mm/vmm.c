@@ -194,7 +194,11 @@ int vmm_file_fill_page(vm_area_t *vma, uintptr_t page_va, uintptr_t kpage){
     //计算偏移
     uint64_t fsz = (ff->inode ? ff->inode->i_size : 0);
     uint64_t off = (vma->vm_pgoff + (page_va - vma->vm_start) / PAGE_SIZE) * PAGE_SIZE;
-    if(off >= fsz)return -1;//访问落在文件末尾之后，按SIGBUS处理
+    //私有映射超出文件末尾的部分读为零页,共享映射才按SIGBU处理
+    if(off >= fsz){
+        if(vma->vm_flags & VM_SHARED)return -1;
+        return 0;
+    }
     //计算要读的字节数，最多读一页
     uint64_t want = fsz - off;
     if(want > PAGE_SIZE)want = PAGE_SIZE;

@@ -383,6 +383,7 @@ int do_execve(const char *path, char *const argv[], char *const envp[]){
         if(exec_write_mem(new_mm, auxv_arr + i * 16, auxv[i], 16)) goto fail;
     }
     sp = argc_addr;
+    exec_set_cmdline(current_task, argv, argc);
     //替换当前任务地址空间
     task_struct *t = current_task;
     mm_struct *old_mm = t->mm;
@@ -409,7 +410,6 @@ int do_execve(const char *path, char *const argv[], char *const envp[]){
     p[12] = exec_entry;//用户程序入口(有解释器时为ld.so入口)
     p[14] = 0;//rax=0
     p[15] = sp;//用户RSP=新栈顶
-    exec_set_cmdline(t, argv, argc);//记下命令行
     if(t->vfork_parent > 0){
         task_struct *vp = TaskFind(t->vfork_parent);
         if(vp){ vp->vfork_waiting = 0; TaskWake(vp); }

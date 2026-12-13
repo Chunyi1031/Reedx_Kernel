@@ -28,6 +28,7 @@
 
 //recv/send标志
 #define MSG_PEEK    0x2
+#define MSG_CTRUNC  0x8
 #define MSG_TRUNC   0x20
 #define MSG_DONTWAIT 0x40
 
@@ -107,11 +108,11 @@ int SockSetOpt(int fd, int level, int optname, const void *val, int len);//设�
 int SockGetOpt(int fd, int level, int optname, void *val, int *len);//读取选项
 int64_t SockSend(int fd, const char *buf, uint64_t len);//发送
 int64_t SockRecv(int fd, char *buf, uint64_t len);//接收
-int64_t SockRecvPeek(int fd, char *buf, uint64_t len);//窥探下一条数据报,不取出
+int64_t SockRecvPeek(int fd, char *buf, uint64_t len);//窥探待收数据,不取出
 int64_t SockSendTo(int fd, const char *buf, uint64_t len, const char *dst_path);//数据报发送到指定路径
 int64_t SockRecvFrom(int fd, char *buf, uint64_t len, char *from_path);//接收并回填来源路径
-int64_t SockSendMsg(int fd, const char *buf, uint64_t len, const char *ctl, uint64_t ctllen, const char *dst_path);//带控制消息发送
-int64_t SockRecvMsg(int fd, char *buf, uint64_t len, char *ctl, uint64_t cap, uint64_t *ctlout, char *from_path);//带控制消息接收
+int64_t SockSendMsg(int fd, const char *buf, uint64_t len, const char *ctl, uint64_t ctllen, const char *dst_path, int dontwait);//带控制消息发送
+int64_t SockRecvMsg(int fd, char *buf, uint64_t len, char *ctl, uint64_t cap, uint64_t *ctlout, char *from_path, int dontwait, int *msgflags);//带控制消息接收
 void *SockFromFd(long fd);//取fd对应的socket对象
 
 #endif

@@ -1874,13 +1874,14 @@ static long fd_write_kbuf(long fd, const char *kbuf, long len){
  */
 static long sys_writev(long fd, long iov, long iovcnt, long a4, long a5, long a6){
 	(void)a4; (void)a5; (void)a6;
-	if(!iov || iovcnt <= 0)return -EINVAL;
+	if(iovcnt < 0 || iovcnt > 1024)return -EMSGSIZE;
+	if(iovcnt == 0)return 0;
+	if(!iov)return -EFAULT;
 	char kbuf[512];
 	long total = 0;
 	uint64_t used = 0;
 	long base_idx = 0;
-	_Bool tty_out = ((fd == 1 || fd == 2) && (!current_task || !current_task->files[fd].used)) ||
-	                (fd_is_console(fd) && (current_task->files[fd].flags & O_ACCMODE) != O_RDONLY);
+	_Bool tty_out = ((fd == 1 || fd == 2) && (!current_task || !current_task->files[fd].used)) || (fd_is_console(fd) && (current_task->files[fd].flags & O_ACCMODE) != O_RDONLY);
 	if(!tty_out){
 		if(!current_task)return -EBADF;
 		if(fd < 0 || fd >= MAX_FD || !current_task->files[fd].used)return -EBADF;
@@ -1913,6 +1914,7 @@ static long sys_writev(long fd, long iov, long iovcnt, long a4, long a5, long a6
 						long w = fd_write_kbuf(fd, kbuf, (long)used);
 						if(w <= 0)return total ? total : w;
 						total += w;
+						if((uint64_t)w < used)return total;//部分写出,未发部分由调用方重发
 					}
 					used = 0;
 				}
@@ -1929,6 +1931,7 @@ static long sys_writev(long fd, long iov, long iovcnt, long a4, long a5, long a6
 			long w = fd_write_kbuf(fd, kbuf, (long)used);
 			if(w <= 0)return total ? total : w;
 			total += w;
+			if((uint64_t)w < used)return total;//部分写出,未发部分由调用方重发
 		}
 	}
 	return total;
@@ -1939,18 +1942,25 @@ static long sys_writev(long fd, long iov, long iovcnt, long a4, long a5, long a6
  */
 static long sys_readv(long fd, long iov, long iovcnt, long a4, long a5, long a6){
 	(void)a4; (void)a5; (void)a6;
-	if(!iov || iovcnt <= 0)return -EINVAL;
-	if(iovcnt > 1024)return -EINVAL;//IOV_MAX
+	//检查参数
+	if((iovcnt < 0) || (iovcnt > 1024))return -EMSGSIZE;
+	if(iovcnt == 0)return 0;
+	if(!iov)return -EFAULT;
+	//遍历iov、并读到缓冲区
 	long total = 0;
 	long base_idx = 0;
 	while(base_idx < iovcnt){
+		//每次最多处理32个iov
 		long n = iovcnt - base_idx;
 		if(n > 32)n = 32;
 		struct iovec vec[32];
-		if(copy_from_user(vec, (void*)((uintptr_t)iov + (uint64_t)base_idx * sizeof(struct iovec)), (uint64_t)n * sizeof(struct iovec)))return total ? total : -EFAULT;
+		if(copy_from_user(vec, (void*)((uintptr_t)iov + (uint64_t)base_idx * sizeof(struct iovec)), (uint64_t)n * sizeof(struct iovec)))return total ? total : -EFAULT;//复制用户空间的iovec到内核
+		//逐个处理
 		for(int i = 0; i < n; i++){
+			//长度
 			uint64_t len = vec[i].iov_len;
 			if(!len)continue;
+			//缓冲区
 			uintptr_t base = (uintptr_t)vec[i].iov_base;
 			if(base >= USER_VADDR_MAX)return total ? total : -EFAULT;
 			while(len > 0){
@@ -1964,6 +1974,7 @@ static long sys_readv(long fd, long iov, long iovcnt, long a4, long a5, long a6)
 				base += (uintptr_t)r;
 				len -= (uint64_t)r;
 				if((uint64_t)r < chunk)return total;
+				if((PollFdReady(fd, FSPOLL_IN) & FSPOLL_IN) == 0)return total;
 			}
 		}
 		base_idx += n;
@@ -4073,7 +4084,8 @@ static long sys_getsockopt(long fd, long level, long optname, long uval, long ul
 	int len = 0;
 	if(copy_from_user(&len, (void*)ulen, sizeof(len)))return -EFAULT;
 	char buf[64];
-	if(len < 0 || len > (int)sizeof(buf))return -EINVAL;
+	if(len < 0)return -EINVAL;
+	if(len > (int)sizeof(buf))len = (int)sizeof(buf);
 	int r = SockGetOpt((int)fd, (int)level, (int)optname, buf, &len);
 	if(r)return r;
 	if(copy_to_user((void*)uval, buf, (unsigned long)len))return -EFAULT;
@@ -4182,9 +4194,10 @@ static long sys_recvfrom(long fd, long buf, long len, long flags, long a5, long 
 }
 
 #define SENDMSG_MAX_LEN (16u * 1024u)//sendmsg/recvmsg单次拼包上限
+#define SENDMSG_IOV_MAX 1024u//iovec段数上限
 
 static long sys_sendmsg(long fd, long msg, long flags, long a4, long a5, long a6){
-	(void)flags; (void)a4; (void)a5; (void)a6;
+	(void)a4; (void)a5; (void)a6;
 	if(!msg)return -EFAULT;
 	struct { void *name; uint32_t namelen; void *iov; uint64_t iovlen; void *control; uint64_t controllen; uint32_t flags; } mh;
 	if(copy_from_user(&mh, (void*)msg, sizeof(mh)))return -EFAULT;
@@ -4226,9 +4239,13 @@ static long sys_sendmsg(long fd, long msg, long flags, long a4, long a5, long a6
 		if(ctl)Pmm_Free((void*)VIRT_TO_PHYS((uintptr_t)ctl), 1);
 		return 0;
 	}
+	if(mh.iovlen > SENDMSG_IOV_MAX){
+		if(ctl)Pmm_Free((void*)VIRT_TO_PHYS((uintptr_t)ctl), 1);
+		return -EMSGSIZE;
+	}
 	//先把所有iovec拼成一条消息
 	uint64_t want = 0;
-	for(uint64_t i = 0; i < mh.iovlen && i < 64; i ++){
+	for(uint64_t i = 0; i < mh.iovlen; i ++){
 		struct { void *base; uint64_t len; } iov;
 		if(copy_from_user(&iov, (char*)mh.iov + i * sizeof(iov), sizeof(iov))){
 			if(ctl)Pmm_Free((void*)VIRT_TO_PHYS((uintptr_t)ctl), 1);
@@ -4248,7 +4265,7 @@ static long sys_sendmsg(long fd, long msg, long flags, long a4, long a5, long a6
 		return -ENOMEM;
 	}
 	uint64_t off = 0;
-	for(uint64_t i = 0; i < mh.iovlen && i < 64 && off < want; i ++){
+	for(uint64_t i = 0; i < mh.iovlen && off < want; i ++){
 		struct { void *base; uint64_t len; } iov;
 		if(copy_from_user(&iov, (char*)mh.iov + i * sizeof(iov), sizeof(iov))){
 			Pmm_Free((void*)VIRT_TO_PHYS((uintptr_t)kbuf), pages);
@@ -4268,7 +4285,7 @@ static long sys_sendmsg(long fd, long msg, long flags, long a4, long a5, long a6
 	if(SockIsNetlink((int)fd)){
 		n = SockNetlinkSend((int)fd, kbuf, off, nl_groups, nl_pid);
 	}else{
-		n = SockSendMsg((int)fd, kbuf, off, ctl, ctllen, dst[0] ? dst : NULL);
+		n = SockSendMsg((int)fd, kbuf, off, ctl, ctllen, dst[0] ? dst : NULL, (int)(flags & MSG_DONTWAIT));
 	}
 	Pmm_Free((void*)VIRT_TO_PHYS((uintptr_t)kbuf), pages);
 	if(ctl)Pmm_Free((void*)VIRT_TO_PHYS((uintptr_t)ctl), 1);
@@ -4284,11 +4301,46 @@ static long sys_recvmsg(long fd, long msg, long flags, long a4, long a5, long a6
 	if(!msg)return -EFAULT;
 	struct { void *name; uint32_t namelen; void *iov; uint64_t iovlen; void *control; uint64_t controllen; uint32_t flags; } mh;
 	if(copy_from_user(&mh, (void*)msg, sizeof(mh)))return -EFAULT;
-	//MSG_PEEK,只探下一条数据报长度,不消费
+	//MSG_PEEK, 拷出数据但不消费
 	if(flags & MSG_PEEK){
+		//按各段iovec总容量窥探
+		uint64_t pcap = 0;
+		for(uint64_t i = 0; mh.iov && i < mh.iovlen && i < 64; i ++){
+			struct { void *base; uint64_t len; } iov;
+			if(copy_from_user(&iov, (char*)mh.iov + i * sizeof(iov), sizeof(iov)))return -EFAULT;
+			pcap += iov.len;
+			if(pcap > SENDMSG_MAX_LEN)pcap = SENDMSG_MAX_LEN;
+		}
+		if(pcap){
+			int ppages = (int)((pcap + PAGE_SIZE - 1) / PAGE_SIZE);
+			char *pbuf = (char*)Pmm_MallocVirt(ppages);
+			if(!pbuf)return -ENOMEM;
+			int64_t pn = SockRecvPeek((int)fd, pbuf, pcap);
+			if(pn <= 0){
+				Pmm_Free((void*)VIRT_TO_PHYS((uintptr_t)pbuf), ppages);
+				return (long)pn;
+			}
+			//分散到各段iovec
+			uint64_t poff = 0;
+			for(uint64_t i = 0; i < mh.iovlen && poff < (uint64_t)pn; i ++){
+				struct { void *base; uint64_t len; } iov;
+				if(copy_from_user(&iov, (char*)mh.iov + i * sizeof(iov), sizeof(iov))){
+					Pmm_Free((void*)VIRT_TO_PHYS((uintptr_t)pbuf), ppages);
+					return -EFAULT;
+				}
+				if(!iov.len)continue;
+				uint64_t c = iov.len > (uint64_t)pn - poff ? (uint64_t)pn - poff : iov.len;
+				if(copy_to_user(iov.base, pbuf + poff, (unsigned long)c)){
+					Pmm_Free((void*)VIRT_TO_PHYS((uintptr_t)pbuf), ppages);
+					return -EFAULT;
+				}
+				poff += c;
+			}
+			Pmm_Free((void*)VIRT_TO_PHYS((uintptr_t)pbuf), ppages);
+		}
 		int64_t plen = SockRecvPeek((int)fd, NULL, 0);
 		if(plen <= 0)return (long)plen;
-		if(mh.name && mh.namelen){
+		if(SockIsNetlink((int)fd) && mh.name && mh.namelen){
 			ksockaddr_nl_t snl; memset(&snl, 0, sizeof(snl));
 			snl.nl_family = AF_NETLINK; snl.nl_groups = 1;
 			uint32_t w = mh.namelen < (uint32_t)sizeof(snl) ? mh.namelen : (uint32_t)sizeof(snl);
@@ -4305,6 +4357,7 @@ static long sys_recvmsg(long fd, long msg, long flags, long a4, long a5, long a6
 		return (long)plen;
 	}
 	if(!mh.iov || mh.iovlen == 0)return 0;
+	if(mh.iovlen > SENDMSG_IOV_MAX)return -EMSGSIZE;
 	char *ctl = NULL;
 	uint64_t ctlcap = 0;
 	if(mh.control && mh.controllen){
@@ -4315,7 +4368,7 @@ static long sys_recvmsg(long fd, long msg, long flags, long a4, long a5, long a6
 	}
 	//按各段iovec的总容量一次收取
 	uint64_t cap = 0;
-	for(uint64_t i = 0; i < mh.iovlen && i < 64; i ++){
+	for(uint64_t i = 0; i < mh.iovlen; i ++){
 		struct { void *base; uint64_t len; } iov;
 		if(copy_from_user(&iov, (char*)mh.iov + i * sizeof(iov), sizeof(iov))){
 			if(ctl)Pmm_Free((void*)VIRT_TO_PHYS((uintptr_t)ctl), 1);
@@ -4335,7 +4388,10 @@ static long sys_recvmsg(long fd, long msg, long flags, long a4, long a5, long a6
 		return -ENOMEM;
 	}
 	uint64_t ctlout = 0;
-	int64_t n = SockRecvMsg((int)fd, kbuf, cap, ctl, ctlcap, &ctlout, NULL);
+	ksockaddr_un_t fname;
+	memset(&fname, 0, sizeof(fname));
+	int msgflags = 0;
+	int64_t n = SockRecvMsg((int)fd, kbuf, cap, ctl, ctlcap, &ctlout, fname.sun_path, (int)(flags & MSG_DONTWAIT), &msgflags);
 	if(n <= 0){
 		Pmm_Free((void*)VIRT_TO_PHYS((uintptr_t)kbuf), pages);
 		if(ctl)Pmm_Free((void*)VIRT_TO_PHYS((uintptr_t)ctl), 1);
@@ -4343,7 +4399,7 @@ static long sys_recvmsg(long fd, long msg, long flags, long a4, long a5, long a6
 	}
 	//把收到的数据分散到各段iovec
 	uint64_t off = 0;
-	for(uint64_t i = 0; i < mh.iovlen && i < 64 && off < (uint64_t)n; i ++){
+	for(uint64_t i = 0; i < mh.iovlen && off < (uint64_t)n; i ++){
 		struct { void *base; uint64_t len; } iov;
 		if(copy_from_user(&iov, (char*)mh.iov + i * sizeof(iov), sizeof(iov))){
 			Pmm_Free((void*)VIRT_TO_PHYS((uintptr_t)kbuf), pages);
@@ -4383,9 +4439,17 @@ static long sys_recvmsg(long fd, long msg, long flags, long a4, long a5, long a6
 		if(copy_to_user((char*)msg + 8, &nl_len, sizeof(nl_len)))return -EFAULT;
 	}else{
 		uint32_t namelen_out = 0;
+		//AF_UNIX数据报才有来源路径
+		if(fname.sun_path[0] && mh.name && mh.namelen){
+			fname.sun_family = AF_UNIX;
+			uint32_t full = (uint32_t)(sizeof(fname.sun_family) + strlen(fname.sun_path) + 1);
+			uint32_t w = mh.namelen < full ? mh.namelen : full;
+			if(copy_to_user(mh.name, &fname, (unsigned long)w))return -EFAULT;
+			namelen_out = full;
+		}
 		if(copy_to_user((char*)msg + 8, &namelen_out, sizeof(namelen_out)))return -EFAULT;
 	}
-	uint32_t flags_out = 0;
+	uint32_t flags_out = (uint32_t)msgflags;
 	if(copy_to_user((char*)msg + 48, &flags_out, sizeof(flags_out)))return -EFAULT;
 	return (long)n;
 }

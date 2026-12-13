@@ -72,9 +72,6 @@ struct ksocket {
     //accept 队列
     ksocket_t  *pending[SK_LISTEN_MAX];
     int         npending;
-    uint64_t    pend_since;  //队列里最早一个连接的入队时刻
-    uint64_t    listen_since;//开始监听的时刻
-    int         accepted_count;//一共被accept过多少次
     _Bool       in_accept_queue;//还在监听者的accept队列里没人取
     //全局名表链
     ksocket_t  *next_named;
@@ -431,7 +428,6 @@ static void sk_release(anon_obj_t *o){
         c->peer_eof = true;
     }
     s->npending = 0;
-    s->pend_since = 0;
     //通知对端EOF
     if(s->peer){
         s->peer->peer_eof = true;
@@ -521,6 +517,8 @@ int SockPair(int family, int type, int proto, long *fd0, long *fd1){
     b->peer = a;
     a->state = b->state = SS_CONNECTED;
     a->peer_pid = b->peer_pid = current_task ? current_task->pid : 0;
+    a->peer_uid = b->peer_uid = current_task ? current_task->cred.euid : 0;
+    a->peer_gid = b->peer_gid = current_task ? current_task->cred.egid : 0;
     int cflags = ((type & SOCK_CLOEXEC) ? O_CLOEXEC : 0) | ((type & SOCK_NONBLOCK) ? O_NONBLOCK : 0);
     int f0 = sk_install(a, cflags);
     if(f0 < 0){
@@ -674,7 +672,6 @@ int SockListen(int fd, int backlog){
     s->backlog = backlog;
     s->listening = true;
     s->state = SS_LISTENING;
-    s->listen_since = rtc_get_epoch();
 	//记下监听者身份
 	if(current_task){
 		s->peer_pid = current_task->pid;
@@ -702,12 +699,16 @@ int SockConnect(int fd, const char *path){
         PollWakeAll();
         return 0;
     }
-    ksocket_t *l = sk_find_named(path);
-    if(!l)return (path[0] == '@') ? -ECONNREFUSED : -ENOENT;
-    if(!l->listening)return -ECONNREFUSED;
-    if(l->npending >= l->backlog)return -ECONNREFUSED;
-    if(l->accepted_count == 0 && l->listen_since && rtc_get_epoch() - l->listen_since > 15)return -ECONNREFUSED;
-    if(l->npending > 0 && l->pend_since && rtc_get_epoch() - l->pend_since >= 2)return -ECONNREFUSED;
+    ksocket_t *l;
+    //队列满时阻塞等待accept腾位,非阻塞返回EAGAIN
+    for(;;){
+        l = sk_find_named(path);
+        if(!l)return (path[0] == '@') ? -ECONNREFUSED : -ENOENT;
+        if(!l->listening)return -ECONNREFUSED;
+        if(l->npending < l->backlog)break;
+        if(c->nonblock)return -EAGAIN;
+        if(PollWait(-1) == POLL_WAIT_INTR)return -EINTR;
+    }
     ksocket_t *srv = sk_alloc(AF_UNIX,c->type);
     if(!srv)return -ENOMEM;
     srv->peer = c;
@@ -724,7 +725,6 @@ int SockConnect(int fd, const char *path){
     c->peer_gid = l->peer_gid;
     l->pending[l->npending ++] = srv;
     srv->in_accept_queue = true;
-    if(l->npending == 1)l->pend_since = rtc_get_epoch();
     PollWakeAll();
     return 0;
 }
@@ -741,8 +741,6 @@ int SockAccept(int fd){
             ksocket_t *s = l->pending[0];
             for(int i = 1;i < l->npending;i ++)l->pending[i - 1] = l->pending[i];
             l->npending --;
-            if(l->npending == 0)l->pend_since = 0;
-            l->accepted_count ++;
             s->in_accept_queue = false;
             return sk_install(s, 0);
         }
@@ -843,13 +841,13 @@ int SockGetOpt(int fd, int level, int optname, void *val, int *len){
             *len = 4;
             return 0;
         case SO_PEERCRED:{
-            if(*len < (int)sizeof(k_ucred_t))return -EINVAL;
+            if(*len < 0)return -EINVAL;
+            if(*len > (int)sizeof(k_ucred_t))*len = (int)sizeof(k_ucred_t);
             k_ucred_t *c = (k_ucred_t*)val;
             memset(c,0,sizeof(*c));
             c->pid = s->peer_pid;
             c->uid = s->peer_uid;
             c->gid = s->peer_gid;
-            *len = (int)sizeof(k_ucred_t);
             return 0;
         }
         case SO_SNDBUF: case SO_RCVBUF:
@@ -904,17 +902,27 @@ int64_t SockRecvFrom(int fd, char *buf, uint64_t len, char *from_path){
     return sk_read((anon_obj_t*)s, buf, len);
 }
 
-//窥探下一条数据报
+//窥探待收数据, 不取出
 int64_t SockRecvPeek(int fd, char *buf, uint64_t len){
     ksocket_t *s = (ksocket_t*)SockFromFd(fd);
     if(!s)return -ENOTSOCK;
-    if(!s->dgram_head)return -EAGAIN;
-    uint64_t n = s->dgram_head->len;
-    if(buf && len && n){
-        uint64_t c = n < len ? n : len;
-        memcpy(buf, s->dgram_head->data, c);
+    if(s->dgram_head){
+        uint64_t n = s->dgram_head->len;
+        if(buf && len && n){
+            uint64_t c = n < len ? n : len;
+            memcpy(buf, s->dgram_head->data, c);
+        }
+        return (int64_t)n;
     }
-    return (int64_t)n;
+    if(s->rc > 0){
+        if(!buf)return (int64_t)s->rc;
+        uint64_t n = len > SKBUF_SIZE ? SKBUF_SIZE : len;
+        if(n > s->rc)n = s->rc;
+        for(uint64_t i = 0;i < n;i ++)buf[i] = s->rbuf[(s->rh + (uint32_t)i) % SKBUF_SIZE];
+        return (int64_t)n;
+    }
+    if(s->type != SOCK_DGRAM && (s->peer_eof || !s->peer))return 0;
+    return -EAGAIN;
 }
 
 //cmsghdr
@@ -965,10 +973,15 @@ static sk_anc_t *sk_anc_parse(const char *ctl, uint64_t ctllen){
 }
 
 //把辅助数据编码成控制消息写回用户
-static int sk_anc_encode(sk_anc_t *a, char *ctl, uint64_t cap, uint64_t *outlen, _Bool passcred){
+static int sk_anc_encode(sk_anc_t *a, char *ctl, uint64_t cap, uint64_t *outlen, _Bool passcred, _Bool *ctrunc){
+    *outlen = 0;
+    if(ctrunc)*ctrunc = false;
     if(!ctl || cap < sizeof(k_cmsghdr_t)){
-        if(a)sk_anc_free(a);
-        return -EMSGSIZE;
+        if(a){
+            sk_anc_free(a);
+            if(ctrunc)*ctrunc = true;
+        }
+        return 0;
     }
     uint64_t off = 0;
     if(a && a->nfds > 0){
@@ -976,7 +989,8 @@ static int sk_anc_encode(sk_anc_t *a, char *ctl, uint64_t cap, uint64_t *outlen,
         uint64_t clen = sizeof(k_cmsghdr_t) + plen;
         if(off + KCMSG_ALIGN(clen) > cap){
             sk_anc_free(a);
-            return -EMSGSIZE;
+            if(ctrunc)*ctrunc = true;
+            return 0;
         }
         int32_t fds[SK_FD_MAX];
         for(int i = 0;i < a->nfds;i ++)fds[i] = sk_fd_install(&a->fds[i]);
@@ -994,7 +1008,11 @@ static int sk_anc_encode(sk_anc_t *a, char *ctl, uint64_t cap, uint64_t *outlen,
         uc.uid = a->uid;
         uc.gid = a->gid;
         uint64_t clen = sizeof(k_cmsghdr_t) + sizeof(uc);
-        if(off + KCMSG_ALIGN(clen) > cap){ sk_anc_free(a); return -EMSGSIZE; }
+        if(off + KCMSG_ALIGN(clen) > cap){
+            sk_anc_free(a);
+            if(ctrunc)*ctrunc = true;
+            return 0;
+        }
         k_cmsghdr_t h;
         h.cmsg_len   = clen;
         h.cmsg_level = SOL_SOCKET;
@@ -1008,10 +1026,48 @@ static int sk_anc_encode(sk_anc_t *a, char *ctl, uint64_t cap, uint64_t *outlen,
     return 0;
 }
 
+typedef struct skmsg_arg {
+    int         dontwait;
+    const char *buf;
+    uint64_t    len;
+    const char *ctl;
+    uint64_t    ctllen;
+    const char *dst_path;
+    char       *rcvbuf;
+    uint64_t    rcvlen;
+    uint64_t    rcvcap;
+    uint64_t   *ctlout;
+    char       *from_path;
+    int        *msgflags;
+} skmsg_arg_t;
+
+//按本次调用的dontwait临时置位非阻塞
+static int64_t sk_run_nonblock(ksocket_t *s, int dontwait, int64_t (*fn)(ksocket_t*, skmsg_arg_t*), skmsg_arg_t *a){
+    _Bool saved = s->nonblock;
+    if(dontwait)s->nonblock = true;
+    int64_t r = fn(s, a);
+    s->nonblock = saved;
+    return r;
+}
+
+static int64_t sk_sendmsg_body(ksocket_t *s, skmsg_arg_t *g);
+static int64_t sk_recvmsg_body(ksocket_t *s, skmsg_arg_t *g);
+
 //带控制消息发送
-int64_t SockSendMsg(int fd, const char *buf, uint64_t len, const char *ctl, uint64_t ctllen, const char *dst_path){
+int64_t SockSendMsg(int fd, const char *buf, uint64_t len, const char *ctl, uint64_t ctllen, const char *dst_path, int dontwait){
     ksocket_t *s = (ksocket_t*)SockFromFd(fd);
     if(!s)return -ENOTSOCK;
+    skmsg_arg_t a = { .buf = buf, .len = len, .ctl = ctl, .ctllen = ctllen, .dst_path = dst_path };
+    return sk_run_nonblock(s, dontwait, sk_sendmsg_body, &a);
+}
+
+//发送主体
+static int64_t sk_sendmsg_body(ksocket_t *s, skmsg_arg_t *g){
+    const char *buf      = g->buf;
+    uint64_t    len      = g->len;
+    const char *ctl      = g->ctl;
+    uint64_t    ctllen   = g->ctllen;
+    const char *dst_path = g->dst_path;
     sk_anc_t *a = sk_anc_parse(ctl, ctllen);
     if(s->family == AF_NETLINK){
         if(a)sk_anc_free(a);
@@ -1069,14 +1125,31 @@ int64_t SockSendMsg(int fd, const char *buf, uint64_t len, const char *ctl, uint
 }
 
 //带控制消息接收
-int64_t SockRecvMsg(int fd, char *buf, uint64_t len, char *ctl, uint64_t cap, uint64_t *ctlout, char *from_path){
+int64_t SockRecvMsg(int fd, char *buf, uint64_t len, char *ctl, uint64_t cap, uint64_t *ctlout, char *from_path, int dontwait, int *msgflags){
     ksocket_t *s = (ksocket_t*)SockFromFd(fd);
     if(!s)return -ENOTSOCK;
+    skmsg_arg_t a = { .rcvbuf = buf, .rcvlen = len, .ctl = ctl, .rcvcap = cap, .ctlout = ctlout, .from_path = from_path, .msgflags = msgflags };
+    return sk_run_nonblock(s, dontwait, sk_recvmsg_body, &a);
+}
+
+//接收主体
+static int64_t sk_recvmsg_body(ksocket_t *s, skmsg_arg_t *g){
+    char     *buf       = g->rcvbuf;
+    uint64_t  len       = g->rcvlen;
+    char     *ctl       = (char*)g->ctl;
+    uint64_t  cap       = g->rcvcap;
+    uint64_t *ctlout    = g->ctlout;
+    char     *from_path = g->from_path;
+    int      *msgflags  = g->msgflags;
     if(ctlout)*ctlout = 0;
+    if(msgflags)*msgflags = 0;
     sk_anc_t *a = NULL;
     int64_t n;
-    if(s->dgram_count > 0)n = sk_dgram_pop_anc(s, buf, len, from_path, &a);
-    else{
+    if(s->dgram_count > 0){
+        uint64_t rawlen = s->dgram_head ? (uint64_t)s->dgram_head->len : 0;
+        n = sk_dgram_pop_anc(s, buf, len, from_path, &a);
+        if(n > 0 && rawlen > len && msgflags)*msgflags |= MSG_TRUNC;
+    }else{
         if(from_path)from_path[0] = 0;
         a = sk_anc_pop(s);
         n = sk_read((anon_obj_t*)s, buf, len);
@@ -1086,7 +1159,9 @@ int64_t SockRecvMsg(int fd, char *buf, uint64_t len, char *ctl, uint64_t cap, ui
         return n;
     }
     if(ctl && cap){
-        if(sk_anc_encode(a, ctl, cap, ctlout, s->passcred) != 0)return -EMSGSIZE;
+        _Bool ctrunc = false;
+        sk_anc_encode(a, ctl, cap, ctlout, s->passcred, &ctrunc);
+        if(ctrunc && msgflags)*msgflags |= MSG_CTRUNC;
     }else if(a)sk_anc_free(a);
     return n;
 }

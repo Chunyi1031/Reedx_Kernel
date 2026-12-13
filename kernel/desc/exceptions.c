@@ -253,10 +253,10 @@ static void user_fault_report(const char *what, exc_frame_t *f, uint64_t error_c
 	{
 		vm_area_t *rv = (current_task && current_task->mm) ? find_vma(current_task->mm, rip) : NULL;
 		vm_area_t *cv = (have_cr2 && current_task && current_task->mm) ? find_vma(current_task->mm, cr2) : NULL;
-		if(rv)printk("  rip[%p,%p) fl=%lx", (void*)rv->vm_start, (void*)rv->vm_end, rv->vm_flags);
+		if(rv)printk("  rip[%p,%p) fl=%lx", (void*)rv->vm_start, (void*)rv->vm_end, (unsigned long)rv->vm_flags);
 		else  printk("  rip none");
 		if(have_cr2){
-			if(cv)printk("  cr2[%p,%p) fl=%lx", (void*)cv->vm_start, (void*)cv->vm_end, cv->vm_flags);
+			if(cv)printk("  cr2[%p,%p) fl=%lx", (void*)cv->vm_start, (void*)cv->vm_end, (unsigned long)cv->vm_flags);
 			else  printk("  cr2 none");
 		}
 	}
@@ -300,6 +300,16 @@ void interrupt_PF(exc_frame_t *f){
 	if(current_task && current_task->mm)
 		fault_pte = (uint64_t*)get_pte((uintptr_t)current_task->mm->pgd, fault_addr & PAGE_MASK, 0, 0);
 	_Bool pte_present = (fault_pte && ((*fault_pte) & PTE_PRESENT)) ? true : false;
+	if(!(error_code & PF_ERR_PRESENT) && !(error_code & PF_ERR_RSVD) && pte_present && current_task){
+		static int retry_pid = -1;
+		static uintptr_t retry_va = 0;
+		if(retry_pid != (int)current_task->pid || retry_va != (fault_addr & PAGE_MASK)){
+			retry_pid = (int)current_task->pid;
+			retry_va = fault_addr & PAGE_MASK;
+			__asm__ volatile("invlpg (%0)" : : "r"(fault_addr) : "memory");
+			return;
+		}
+	}
 	//一次缺页只处理一次
 	if (!pte_present && !(error_code & PF_ERR_RSVD)) {
 		if (current_task && current_task->mm) {
