@@ -63,6 +63,7 @@ static void __attribute__((noreturn)) user_exception_exit(int sig){
 		TaskKillGroup(current_task->tgid, current_task);//一个线程挂了整组都要退
 		UserTaskExit(128 + sig);
 	}
+	TTY_Flush();
 	SYSTEM_STOP();
 }
 
@@ -164,6 +165,7 @@ void exc_dispatch(exc_frame_t *f){
 		return;
 	}
 	DrawString("The machine needs to restart\n",SYSTEM_ScreenInfo.Width/2-145,SYSTEM_ScreenInfo.Height/2-8,COLOR_YELLOW);
+	TTY_Flush();
 	SYSTEM_STOP();
 }
 
@@ -427,6 +429,7 @@ pf_error:
 	TTY_Print(error_code & PF_ERR_RSVD ? "[RESERVED]" : "", COLOR_YELLOW);
 	TTY_PrintChar('\n',0);
 	DrawString("The machine needs to restart\n",SYSTEM_ScreenInfo.Width/2-145,SYSTEM_ScreenInfo.Height/2-8,COLOR_YELLOW);
+	TTY_Flush();
 	SYSTEM_STOP();
 }
 
@@ -449,6 +452,7 @@ void interrupt_GP(exc_frame_t *f){
 	printk(PRINTK_EMERG":( #GP");
 	dump_frame(exception_names[INT_GATE_GP], f);
 	DrawString("The machine needs to restart\n",SYSTEM_ScreenInfo.Width/2-145,SYSTEM_ScreenInfo.Height/2-8,COLOR_YELLOW);
+	TTY_Flush();
 	SYSTEM_STOP();
 }
 

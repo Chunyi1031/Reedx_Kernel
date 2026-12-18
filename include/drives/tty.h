@@ -29,6 +29,14 @@ void TTY_Print(const char *str,uint32_t color);
 void TTY_SetCursor(uint16_t col,uint16_t row);
 void TTY_Clear();
 
+#ifndef TTY_SERIAL_OUTPUT
+#define TTY_SERIAL_OUTPUT 1
+#endif
+void TTY_Flush(void);//把输出缓冲刷到屏幕/串口
+void TTY_FlushWait(void);//刷空输出队列
+void TTY_EnableAsync(_Bool en);//开关异步输出缓冲
+_Bool TTY_HasResp(void);//是否有待返回的终端应答
+
 /*DeepSeek-V4.1-Flash*/
 void TTY_PrintColor(const char *str,uint32_t fg,uint32_t bg);
 _Bool TTY_ReadReady(void);//终端输入是否就绪(供poll判定POLLIN)

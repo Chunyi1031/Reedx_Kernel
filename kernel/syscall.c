@@ -224,12 +224,17 @@ static long sys_read(long fd, long buf, long count, long a4, long a5, long a6){
 	//键盘读取
 	if((fd == 0 && (!current_task || !current_task->files[0].used)) || (fd_is_console(fd) && (current_task->files[fd].flags & O_ACCMODE) != O_WRONLY)){
 		if(count == 0)return 0;
+		if(current_task && fd >= 0 && fd < MAX_FD){
+			if(current_task->files[fd].flags & O_NONBLOCK)TTY_Flush();//非阻塞只试一次
+			else TTY_FlushWait();//先把未解析的终端请求处理掉
+		}
 		if(current_task && fd >= 0 && fd < MAX_FD && (current_task->files[fd].flags & O_NONBLOCK)){
-			_Bool rdy = current_task->files[fd].tty_mark ? TTY_ReadReady() : (Kbd_Available() > 0);
+			_Bool rdy = (current_task->files[fd].tty_mark || TTY_HasResp()) ? TTY_ReadReady() : (Kbd_Available() > 0);
 			if(!rdy)return -EAGAIN;
 		}
 		if(current_task && fd >= 0 && fd < MAX_FD){
 			if(count > 1)current_task->files[fd].tty_mark = true;
+			if(TTY_HasResp())current_task->files[fd].tty_mark = true;//有终端应答时走行规程返回
 			if(current_task->files[fd].tty_mark){
 				char lbuf[TTY_LINE_MAX];
 				long n = TTY_TermRead(lbuf, count);

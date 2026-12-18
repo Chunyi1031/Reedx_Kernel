@@ -78,8 +78,10 @@ static const char *level_strings[] = {
 };
 
 void task_putlog(){
+	TTY_EnableAsync(true);//开启异步输出缓冲
 	while(1){
 		print_to_console(8);
+		TTY_Flush();
 		msleep(10);
 	}
 }
@@ -394,6 +396,7 @@ void panic_report(struct exc_frame *f, const char *msg){
 	else panic_line("task: none");
 	panic_line("The system will terminate, and then you can restart it.");
 	print_to_console(PRINTK_COUNT_MAX);//把日志环形缓冲区刷到屏幕上
+	TTY_Flush();//把输出缓冲全部刷出去
 	cli();
 	SYSTEM_STOP();
 }

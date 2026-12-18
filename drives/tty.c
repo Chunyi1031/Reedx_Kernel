@@ -11,6 +11,7 @@
 #include <task.h>
 #include <signals.h>
 #include <delay.h>
+#include <poll.h>
 
 #define ANSI_BLACK     0xFF000000
 #define ANSI_RED       0xFFAA0000
@@ -186,6 +187,17 @@ static void tty_move_cells(int row,int dst_col,int src_col,int count){
 static int g_scroll_top = 0;
 static int g_scroll_bot = -1;
 
+//保存中断标志
+static inline uint64_t tty_save_irq(void){
+    uint64_t f;
+    __asm__ volatile("pushfq\n\tpopq %0" : "=r"(f) : : "memory");
+    return f;
+}
+//恢复中断标志
+static inline void tty_restore_irq(uint64_t f){
+    __asm__ volatile("pushq %0\n\tpopfq" : : "r"(f) : "memory");
+}
+
 static char g_resp[96];
 static int  g_resp_len = 0;
 static int  g_resp_pos = 0;
@@ -193,19 +205,38 @@ static int  g_resp_pos = 0;
 //追加一段应答字节
 static void tty_resp_put(const char *s,int n){
     if(n <= 0)return;
+    uint64_t f = tty_save_irq();
+    __asm__ volatile("cli" ::: "memory");
     if(g_resp_len + n > (int)sizeof(g_resp)){
         g_resp_len = 0;
         g_resp_pos = 0;
-        if(n > (int)sizeof(g_resp))return;
+        if(n > (int)sizeof(g_resp)){
+            tty_restore_irq(f);
+            return;
+        }
     }
     memcpy(g_resp + g_resp_len, s, (size_t)n);
     g_resp_len += n;
+    tty_restore_irq(f);
+    PollWakeAll();//应答可读,唤醒等彅poll的进程
 }
 
 //丢弃未读应答
 static void tty_resp_drop(void){
+    uint64_t f = tty_save_irq();
+    __asm__ volatile("cli" ::: "memory");
     g_resp_len = 0;
     g_resp_pos = 0;
+    tty_restore_irq(f);
+}
+
+//是否有待返回的终端应答字节
+_Bool TTY_HasResp(void){
+    uint64_t f = tty_save_irq();
+    __asm__ volatile("cli" ::: "memory");
+    _Bool r = (g_resp_pos < g_resp_len);
+    tty_restore_irq(f);
+    return r;
 }
 
 //滚动区域的下边界(行号)
@@ -620,23 +651,136 @@ static void tty_put_char(const char c,uint32_t color){
     TTY_PrintCol ++;//记录打印位置
 }
 
-void TTY_PrintChar(const char c,uint32_t color){
+#define TTY_OUTBUF_SIZE 2048//异步输出环形缓冲条目数
+
+static char     g_out_ch[TTY_OUTBUF_SIZE];
+static uint32_t g_out_color[TTY_OUTBUF_SIZE];
+static uint32_t g_out_head = 0;//写入位置
+static uint32_t g_out_tail = 0;//读出位置
+static _Bool    g_out_async = false;//是否启用异步输出缓冲
+static volatile _Bool g_out_flushing = false;//正在刷出中
+
+//真正输出一个字符到串口/屏幕
+static void tty_out_now(const char c,uint32_t color){
+#if TTY_SERIAL_OUTPUT
     SerialWriteChar(SERIAL_COM1,c);
+#endif
     if(!TTY_ScreenEnabled)return;
-    tty_cursor_erase();//光标马上要挪了, 先擦掉
+    tty_cursor_erase();
     tty_put_char(c,color);
     tty_cursor_draw(TTY_EffectiveFg(color),TTY_EffectiveBg());
 }
 
+//开关异步输出缓冲
+void TTY_EnableAsync(_Bool en){
+    g_out_async = en;
+}
+
+//把缓冲的字符刷到屏幕/串口
+void TTY_Flush(void){
+    //关终端并保存中断标志
+    uint64_t f = tty_save_irq();
+    __asm__ volatile("cli" ::: "memory");
+    //如果有人在刷,直接返回
+    if(g_out_flushing){
+        tty_restore_irq(f);
+        return;
+    }
+    //循环输出直到缓冲空
+    g_out_flushing = true;
+    tty_restore_irq(f);
+    while(1){
+        f = tty_save_irq();
+        __asm__ volatile("cli" ::: "memory");
+        if(g_out_head == g_out_tail){
+            tty_restore_irq(f);
+            break;
+        }
+        char c = g_out_ch[g_out_tail];
+        uint32_t color = g_out_color[g_out_tail];
+        g_out_tail = (g_out_tail + 1) % TTY_OUTBUF_SIZE;
+        tty_restore_irq(f);
+        tty_out_now(c,color);
+    }
+    f = tty_save_irq();
+    //清空标志
+    __asm__ volatile("cli" ::: "memory");
+    g_out_flushing = false;
+    tty_restore_irq(f);
+}
+
+//刷空输出队列,若别人正在刷则等它完成
+void TTY_FlushWait(void){
+    for(int i = 0; i < 200; i ++){
+        TTY_Flush();
+        if(!g_out_flushing)return;
+        msleep(1);
+    }
+}
+
+void TTY_PrintChar(const char c,uint32_t color){
+    //未启用异步输出缓冲,直接输出
+    if(!g_out_async){
+        tty_out_now(c,color);
+        return;
+    }
+    //输出到缓冲区
+    while(1){
+        uint64_t f = tty_save_irq();
+        __asm__ volatile("cli" ::: "memory");
+        uint32_t next = (g_out_head + 1) % TTY_OUTBUF_SIZE;
+        if(next != g_out_tail){
+            g_out_ch[g_out_head] = c;
+            g_out_color[g_out_head] = color;
+            g_out_head = next;
+            tty_restore_irq(f);
+            return;
+        }
+        tty_restore_irq(f);
+        TTY_Flush();//缓冲满,先刷一次
+        //有人在刷,直接同步输出防死循环
+        if(g_out_flushing){
+            tty_out_now(c,color);
+            return;
+        }
+    }
+}
+
 void TTY_Print(const char *str,uint32_t color){
-    uint16_t i = 0;
+    if(!g_out_async){
+        for(int i = 0;str[i];i ++)tty_out_now(str[i],color);
+        return;
+    }
+    uint32_t i = 0;
+    //循环输出到缓冲区
     while(str[i]){
-        TTY_PrintChar(str[i],color);
-        i ++;
+        uint64_t f = tty_save_irq();
+        __asm__ volatile("cli" ::: "memory");
+        uint32_t used = (g_out_head + TTY_OUTBUF_SIZE - g_out_tail) % TTY_OUTBUF_SIZE;
+        uint32_t room = TTY_OUTBUF_SIZE - 1 - used;
+        uint32_t head = g_out_head;
+        while(str[i] && room){
+            g_out_ch[head] = str[i];
+            g_out_color[head] = color;
+            head = (head + 1) % TTY_OUTBUF_SIZE;
+            room --;
+            i ++;
+        }
+        g_out_head = head;
+        tty_restore_irq(f);
+        if(!room && str[i]){
+            TTY_Flush();//缓冲满,先刷一次再续
+            //有人在刷,直接同步输出防死循环
+            if(g_out_flushing){
+                for(;str[i];i ++)tty_out_now(str[i],color);
+                return;
+            }
+        }
     }
 }
 
 void TTY_SetCursor(uint16_t col,uint16_t row){
+    TTY_Flush();
     TTY_PrintCol = col;
     TTY_PrintRow = row;
     if(!TTY_ScreenEnabled)return;
@@ -645,6 +789,7 @@ void TTY_SetCursor(uint16_t col,uint16_t row){
 }
 
 void TTY_Clear(){
+    TTY_Flush();
     if(!TTY_ScreenEnabled)return;
     fillRect(0,0,SYSTEM_ScreenInfo.Width,SYSTEM_ScreenInfo.Height,TTY_EffectiveBg());
     g_cur_on = false;
@@ -653,6 +798,7 @@ void TTY_Clear(){
 
 //清屏并复位光标与滚动区
 void TTY_ResetScreen(void){
+    TTY_Flush();
     g_scroll_top = 0;
     g_scroll_bot = -1;
     TTY_PrintCol = 0;
@@ -671,10 +817,11 @@ static void TTY_SetStyle(uint32_t fg,uint32_t bg){
 
 //内核侧带颜色打印
 void TTY_PrintColor(const char *str,uint32_t fg,uint32_t bg){
+    TTY_Flush();//先刷掉已排队的字符,避免颜色状态错过
     uint32_t sfg = g_ansi_fg, sbg = g_ansi_bg;
     _Bool    sbl = g_ansi_bold;
     TTY_SetStyle(fg,bg);
-    TTY_Print(str,CurrentConsoleStyle.TextColor);
+    for(const char *p = str;*p;p ++)tty_out_now(*p,CurrentConsoleStyle.TextColor);
     g_ansi_fg = sfg;
     g_ansi_bg = sbg;
     g_ansi_bold = sbl;
@@ -785,6 +932,7 @@ static long tty_term_read(char *kbuf, long count);//先声明: 外层包装要�
 //行规程读取
 long TTY_TermRead(char *kbuf, long count){
     g_tty_reader_waiting = 1;
+    TTY_FlushWait();//把输出队列里滞留的内容解析掉,DSR应答才能就绪
     long r = tty_term_read(kbuf, count);
     g_tty_reader_waiting = 0;
     return r;
@@ -797,12 +945,15 @@ static long tty_term_read(char *kbuf, long count){
     g_tty_fg_pid = current_task ? current_task->pid : 0;//记住前台任务
     //应答字节优先返回
     if(g_resp_pos < g_resp_len){
+        uint64_t f = tty_save_irq();
+        __asm__ volatile("cli" ::: "memory");
         int avail = g_resp_len - g_resp_pos;
         int rn = avail < ccount ? avail : ccount;
-        memcpy(kbuf, g_resp + g_resp_pos, (size_t)rn);
+        if(rn > 0)memcpy(kbuf, g_resp + g_resp_pos, (size_t)rn);
         g_resp_pos += rn;
         if(g_resp_pos >= g_resp_len)g_resp_len = g_resp_pos = 0;
-        return rn;
+        tty_restore_irq(f);
+        if(rn > 0)return rn;
     }
     //非规范模式: 单键直返
     if(!(g_tty_term.lflag & TTY_ICANON)){
