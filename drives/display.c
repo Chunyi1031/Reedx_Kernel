@@ -122,7 +122,6 @@ static void fb_flush_rect(int x0,int y0,int x1,int y1){
     }
 }
 
-__attribute__((optimize("-O0")))
 //rgb转16进制
 uint32_t rgb(uint8_t red, uint8_t green, uint8_t blue){
     return ((uint32_t)255 << 24) | ((uint32_t)red << 16) | ((uint32_t)green << 8) | blue;

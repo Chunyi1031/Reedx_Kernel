@@ -41,11 +41,12 @@ KERNELRELEASE = $(VERSION).$(PATCHLEVEL).$(SUBLEVEL)$(EXTRAVERSION)
 
 # ========== 架构与工具链 ==========
 ARCH      ?= x86_64
+CROSS_COMPILE ?= x86_64-linux-gnu-
 
-CC         = x86_64-linux-gnu-gcc
-LD         = x86_64-linux-gnu-ld
-AR         = x86_64-linux-gnu-ar
-OBJCOPY    = x86_64-linux-gnu-objcopy
+CC         = $(CROSS_COMPILE)gcc
+LD         = $(CROSS_COMPILE)ld
+AR         = $(CROSS_COMPILE)ar
+OBJCOPY    = $(CROSS_COMPILE)objcopy
 
 # ========== 路径定义 ==========
 srctree    := $(CURDIR)
@@ -54,12 +55,25 @@ build-dir  := build
 script-dir := scripts
 
 # ========== 包含路径与编译标志 ==========
+# 探测编译器是否支持某选项
+cc-option = $(shell if $(CC) $(1) -x c -c /dev/null -o /dev/null 2>/dev/null; then echo $(1); fi)
 # -I 标志确保 #include <klib.h> 能从 $(srctree) 根目录和 $(srctree)/include 找到
 KBUILD_CFLAGS := -I$(srctree) -I$(srctree)/include
 # 内核基础标志
-KBUILD_CFLAGS += -ffreestanding -fno-stack-protector -mno-red-zone
-KBUILD_CFLAGS += -fno-builtin -nostdlib -m64
-KBUILD_CFLAGS += -Wall -Wno-unused-function -Wno-unused-variable -O0
+KBUILD_CFLAGS += -std=gnu99 -ffreestanding -fno-stack-protector -mno-red-zone
+# 禁止内核生成 SIMD/x87 指令（中断/系统调用不保存用户 FPU 状态）
+KBUILD_CFLAGS += $(call cc-option,-mno-sse) $(call cc-option,-mno-sse2)
+KBUILD_CFLAGS += $(call cc-option,-mno-mmx) $(call cc-option,-mno-3dnow)
+KBUILD_CFLAGS += $(call cc-option,-mno-avx) $(call cc-option,-mno-80387)
+# 禁止未定义行为优化，与 Linux 内核保持一致
+KBUILD_CFLAGS += $(call cc-option,-fno-strict-aliasing)
+KBUILD_CFLAGS += $(call cc-option,-fno-common)
+KBUILD_CFLAGS += $(call cc-option,-fno-strict-overflow)
+KBUILD_CFLAGS += $(call cc-option,-fno-delete-null-pointer-checks)
+KBUILD_CFLAGS += $(call cc-option,-fno-asynchronous-unwind-tables)
+KBUILD_CFLAGS += $(call cc-option,-fno-tree-loop-distribute-patterns)
+KBUILD_CFLAGS += -fno-builtin -nostdlib -m64 -g
+KBUILD_CFLAGS += -Wall -Wno-unused-function -Wno-unused-variable -O2
 
 # 链接标志
 KBUILD_LDFLAGS := -nostdlib -static -T $(srctree)/kernel64.ld
