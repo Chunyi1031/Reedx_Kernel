@@ -16,6 +16,12 @@
 #include <mm/vmm.h>
 
 #define MEMFD_MAX_BYTES (16ULL * 1024 * 1024)//单个 memfd 上限
+#define MEMFD_SEAL_SEAL      0x0001u
+#define MEMFD_SEAL_SHRINK    0x0002u
+#define MEMFD_SEAL_GROW      0x0004u
+#define MEMFD_SEAL_WRITE     0x0008u
+#define MEMFD_SEAL_FUTURE_WR 0x0010u
+#define MEMFD_SEAL_ALL       0x001fu
 
 typedef struct memfd_obj {
     anon_obj_t hdr;
@@ -23,6 +29,7 @@ typedef struct memfd_obj {
     uint64_t   size;   //当前文件大小
     uint64_t   cap;    //缓冲区容量
     uint64_t   pos;    //读写位置
+    uint32_t   seals;  //密封位
 } memfd_obj_t;
 
 //把缓冲区扩到 need 字节
@@ -132,4 +139,22 @@ uint64_t AnonMemFdSize(void *obj){
     anon_obj_t *o = (anon_obj_t*)obj;
     if(!o || o->kind != ANON_MEMFD)return 0;
     return ((memfd_obj_t*)o)->size;
+}
+
+//设置 memfd 密封位
+int AnonMemFdSetSeals(void *obj, uint32_t seals){
+    anon_obj_t *o = (anon_obj_t*)obj;
+    if(!o || o->kind != ANON_MEMFD)return -EINVAL;
+    memfd_obj_t *m = (memfd_obj_t*)o;
+    if(seals & ~MEMFD_SEAL_ALL)return -EINVAL;
+    if(m->seals & MEMFD_SEAL_SEAL)return -EPERM;
+    m->seals |= seals;
+    return 0;
+}
+
+//取 memfd 密封位(非 memfd 返回 0)
+uint32_t AnonMemFdGetSeals(void *obj){
+    anon_obj_t *o = (anon_obj_t*)obj;
+    if(!o || o->kind != ANON_MEMFD)return 0;
+    return ((memfd_obj_t*)o)->seals;
 }

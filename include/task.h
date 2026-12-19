@@ -80,6 +80,7 @@ typedef struct task_struct {
     pid_t               vfork_parent;//等待本进程exec/退出的父进程pid
     int                 vfork_waiting;//父进程是否正在等待
     int                 sig_exit;   //被信号终止时的信号号
+    int                 no_new_privs;//PR_SET_NO_NEW_PRIVS标志
     pid_t               ptracer;    //跟踪本进程的tracer(pid)
     uint32_t            ptrace_opts;//PTRACE_O_* 选项
     int                 ptrace_stopped;//正处于ptrace停止点

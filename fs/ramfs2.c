@@ -297,6 +297,20 @@ static int ramfs_setattr(struct dentry *dentry, void *iattr){
     return 0;
 }
 
+//给已有的inode再挂一个名字
+static int ramfs_link(struct dentry *old, struct inode *dir, struct dentry *newd){
+    if(!old || !old->d_inode || !dir || !newd)return -ENOENT;
+    struct inode *inode = old->d_inode;
+    if((inode->i_mode & S_IFMT) == S_IFDIR)return -EPERM;
+    if(newd->d_inode)return -EEXIST;
+    d_add(newd, inode);
+    inode->i_nlink ++;
+    inode->i_ctime_s = (int64_t)rtc_get_epoch();
+    dir->i_mtime_s = dir->i_ctime_s = inode->i_ctime_s;
+    ramfs_link_child(dir, newd);
+    return 0;
+}
+
 //建符号链接
 static int ramfs_symlink(struct inode *dir, struct dentry *dentry, const char *target){
     if(!dir || !dentry || !target)return -EINVAL;
@@ -336,6 +350,7 @@ static const struct inode_operations g_ramfs_iops = {
     .mknod    = ramfs_mknod,
     .unlink   = ramfs_unlink,
     .rmdir    = ramfs_rmdir,
+    .link     = ramfs_link,
     .symlink  = ramfs_symlink,
     .rename   = ramfs_rename,
     .get_link = ramfs_get_link,

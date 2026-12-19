@@ -28,6 +28,7 @@ typedef struct eventfd_obj {
 
 #define EFD_SEMAPHORE_FLAG 1
 #define EFD_NONBLOCK_FLAG  0x800
+#define EFD_CLOEXEC_FLAG   0x80000
 
 static short ev_poll(anon_obj_t *o, short want){
     (void)want;
@@ -70,11 +71,12 @@ static const anon_ops_t g_ev_ops = { .read = ev_read, .write = ev_write, .poll =
 
 //创建 eventfd
 int AnonEventFd(uint32_t initval, int flags){
+    if(flags & ~(EFD_SEMAPHORE_FLAG | EFD_NONBLOCK_FLAG | EFD_CLOEXEC_FLAG))return -EINVAL;
     eventfd_obj_t *e = (eventfd_obj_t*)AnonAlloc(ANON_EVENTFD, &g_ev_ops, sizeof(*e));
     if(!e)return -ENOMEM;
     e->count     = initval;
     e->semaphore = (flags & EFD_SEMAPHORE_FLAG) != 0;
-    return AnonInstallFd(e, (flags & EFD_NONBLOCK_FLAG) ? 1 : 0);
+    return AnonInstallFd(e, O_RDWR | (flags & (EFD_NONBLOCK_FLAG | EFD_CLOEXEC_FLAG)));
 }
 
 //---- timerfd ----
@@ -124,14 +126,18 @@ static uint64_t ns_to_ticks(uint64_t ns){
     return t;
 }
 
+#define TFD_NONBLOCK_FLAG 0x800
+#define TFD_CLOEXEC_FLAG  0x80000
+
 //创建 timerfd
 int AnonTimerFdCreate(int clockid, int flags){
     (void)clockid;
+    if(flags & ~(TFD_NONBLOCK_FLAG | TFD_CLOEXEC_FLAG))return -EINVAL;
     timerfd_obj_t *t = (timerfd_obj_t*)AnonAlloc(ANON_TIMERFD, &g_tf_ops, sizeof(*t));
     if(!t)return -ENOMEM;
     t->next = g_timers;
     g_timers = t;
-    return AnonInstallFd(t, flags & 1);
+    return AnonInstallFd(t, O_RDWR | (flags & (TFD_NONBLOCK_FLAG | TFD_CLOEXEC_FLAG)));
 }
 
 //装载/解除定时器
@@ -245,10 +251,11 @@ int AnonSignalFd(int fd, uint64_t kmask, int flags){
         PollWakeAll();
         return fd;
     }
+    if(flags & ~(SFD_NONBLOCK_FLAG | SFD_CLOEXEC_FLAG))return -EINVAL;
     signalfd_obj_t *s = (signalfd_obj_t*)AnonAlloc(ANON_SIGNALFD, &g_sf_ops, sizeof(*s));
     if(!s)return -ENOMEM;
     s->mask = kmask;
-    return AnonInstallFd(s, (int)(flags & (SFD_NONBLOCK_FLAG | SFD_CLOEXEC_FLAG)));
+    return AnonInstallFd(s, O_RDWR | (int)(flags & (SFD_NONBLOCK_FLAG | SFD_CLOEXEC_FLAG)));
 }
 
 //---- pidfd ----
@@ -276,12 +283,13 @@ static const anon_ops_t g_pf_ops = { .poll = pf_poll };
 //打开一个指向进程的 pidfd
 int AnonPidFdOpen(long pid, int flags){
     if(pid <= 0)return -EINVAL;
+    if(flags & ~0x800)return -EINVAL;//PIDFD_NONBLOCK
     if(!TaskFind((pid_t)pid))return -ESRCH;
     pidfd_obj_t *p = (pidfd_obj_t*)AnonAlloc(ANON_PIDFD, &g_pf_ops, sizeof(*p));
     if(!p)return -ENOMEM;
     p->pid = pid;
     p->reported = false;
-    return AnonInstallFd(p, flags & 1);
+    return AnonInstallFd(p, O_RDONLY | (flags & 0x800));
 }
 
 //取pidfd指向的进程号

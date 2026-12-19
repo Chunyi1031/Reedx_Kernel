@@ -14,6 +14,7 @@
 #define KERNEL_VIRTUAL_ADDR_START 0xFFFF800000000000ULL
 #define KERNEL_VIRTUAL_ADDR_END   0xFFFFFFFFFFFFFFFFULL
 #define USER_VADDR_MAX            0x0000800000000000ULL
+#define USER_MMAP_BASE            0x80000000ULL//mmap区下限,brk上限
 
 #define PHYS_TO_VIRT(paddr) (((uintptr_t)(paddr) >= KERNEL_VIRTUAL_ADDR_START) ? (uintptr_t)(paddr) : ((uintptr_t)(paddr) + KERNEL_VIRTUAL_ADDR_START))
 #define VIRT_TO_PHYS(vaddr) (((uintptr_t)(vaddr) >= KERNEL_VIRTUAL_ADDR_START) ? ((uintptr_t)(vaddr) - KERNEL_VIRTUAL_ADDR_START) : (uintptr_t)(vaddr))
@@ -45,6 +46,8 @@ typedef struct vm_area_struct {
     struct mm_struct *vm_mm;        //所属的 mm_struct
     vmm_file_t *vm_file;            //文件映射的打开描述
     uint64_t vm_pgoff;              //映射在文件里的起始页号
+    void *vm_anon;                  //共享映射的匿名对象
+    uint64_t vm_anon_off;           //映射在匿名对象里的起始偏移
 } vm_area_t;
 
 //任务内存描述符
@@ -104,6 +107,7 @@ int vmm_mmap_vma(mm_struct *mm, uintptr_t vaddr, uint64_t length, uint64_t flags
  * @author DeepSeek V4.1 Flash
  */
 uintptr_t vmm_find_gap(mm_struct *mm, uintptr_t hint, uint64_t bytes);//找一段空闲区间
+int vmm_range_overlap(mm_struct *mm, uintptr_t start, uintptr_t end);//[start,end)是否与已有VMA重叠
 /**
  * @brief 为用户地址空间映射一页
  * @param mm: 地址空间
@@ -122,6 +126,7 @@ uintptr_t vmm_file_shared_page(vm_area_t *vma, uintptr_t page_va);//取共享文
 void vmm_file_shared_unref(vm_area_t *vma, uintptr_t page_va);//释放一次共享文件页引用
 void vmm_file_shared_unref_vma(vm_area_t *vma, uintptr_t from, uintptr_t to);//按页表项释放VMA范围内的共享文件页
 void vmm_file_writeback(mm_struct *mm, vm_area_t *vma, uintptr_t from, uintptr_t to);//把[from,to)范围内已映射的页写回文件
+void vmm_anon_writeback(mm_struct *mm, vm_area_t *vma, uintptr_t from, uintptr_t to);//把[from,to)范围内共享匿名映射的页写回对象
 void vmm_sync_file(mm_struct *mm, struct fs_file *ff);//把某个文件在所有映射里的脏页写回
 void vmm_msync(mm_struct *mm, uintptr_t start, uintptr_t end);//把[start,end)范围内所有文件映射的脏页写回
 

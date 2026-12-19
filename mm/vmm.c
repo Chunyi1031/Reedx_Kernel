@@ -13,6 +13,7 @@
 #include <task.h>
 #include <fs.h>
 #include <vfs.h>
+#include <anon.h>
 
 void InitKernelMapping() {
     //遍历所有物理内存描述符，逐页映射
@@ -395,6 +396,27 @@ void vmm_file_writeback(mm_struct *mm, vm_area_t *vma, uintptr_t from, uintptr_t
     }
 }
 
+//把共享匿名映射的脏页写回对象
+void vmm_anon_writeback(mm_struct *mm, vm_area_t *vma, uintptr_t from, uintptr_t to){
+    if(!mm || !mm->pgd || !vma || !vma->vm_anon)return;
+    if(from < vma->vm_start)from = vma->vm_start;
+    if(to > vma->vm_end)to = vma->vm_end;
+    if(from >= to)return;
+    uint64_t fsz = AnonMemFdSize(vma->vm_anon);
+    for(uintptr_t va = from & PAGE_MASK; va < to; va += PAGE_SIZE){
+        uint64_t *pte = (uint64_t*)get_pte((uintptr_t)mm->pgd, va, 0, 0);
+        if(!pte || !pte_is_present(*pte))continue;
+        uintptr_t pa = pte_get_paddr(*pte);
+        if(!pa)continue;
+        uint64_t off = vma->vm_anon_off + (va - vma->vm_start);
+        if(off >= fsz)continue;
+        uint64_t want = fsz - off;
+        if(want > PAGE_SIZE)want = PAGE_SIZE;
+        if(AnonSeek(vma->vm_anon, (int64_t)off, SEEK_SET) < 0)continue;
+        AnonWrite(vma->vm_anon, (void*)PHYS_TO_VIRT(pa), want);
+    }
+}
+
 void vmm_sync_file(mm_struct *mm, struct fs_file *ff){
     if(!mm || !ff || !ff->inode)return;
     vm_area_t *vma;
@@ -411,6 +433,7 @@ void vmm_msync(mm_struct *mm, uintptr_t start, uintptr_t end){
     list_for_each_entry(vma, &mm->mmap, vm_list){
         if(vma->vm_end <= start || vma->vm_start >= end)continue;
         vmm_file_writeback(mm, vma, start, end);
+        vmm_anon_writeback(mm, vma, start, end);
     }
 }
 
@@ -447,7 +470,7 @@ mm_struct* vmm_create_address_space(void){
     mm->start_brk  = 0x700000;
     mm->brk        = 0x700000;
     mm->start_stack = 0x7FFFFFFFF000ULL;
-    mm->mmap_hint = 0x10000000ULL;
+    mm->mmap_hint = USER_MMAP_BASE;
     mm->total_vm = 0;
     mm->rss = 0;
     return mm;
@@ -538,8 +561,10 @@ void vmm_destroy_address_space(mm_struct *mm){
                 vmm_file_writeback(mm, vma, vma->vm_start, vma->vm_end);
                 vmm_file_shared_unref_vma(vma, vma->vm_start, vma->vm_end);
             }
+            if(vma->vm_anon)vmm_anon_writeback(mm, vma, vma->vm_start, vma->vm_end);
             list_del(&vma->vm_list);
             if(vma->vm_file)vmm_file_put(vma->vm_file);
+            if(vma->vm_anon)AnonPut(vma->vm_anon);
             Pmm_Free((void*)VIRT_TO_PHYS((uintptr_t)vma), 1);
         }
         mm->mmap.next = &mm->mmap;
@@ -670,6 +695,7 @@ static vm_area_t* vma_clone(vm_area_t *src_vma, mm_struct *dst_mm) {
     memcpy(dst_vma, src_vma, sizeof(vm_area_t));
     dst_vma->vm_mm = dst_mm;//更新VMA的mm指向
     if(dst_vma->vm_file)vmm_file_get(dst_vma->vm_file);//父子共用同一份打开描述
+    if(dst_vma->vm_anon)AnonGet(dst_vma->vm_anon);
     //重置链表节点
     dst_vma->vm_list.prev = NULL;
     dst_vma->vm_list.next = NULL;
@@ -759,11 +785,10 @@ uintptr_t vmm_find_gap(mm_struct *mm, uintptr_t hint, uint64_t bytes){
     if(!mm || !bytes)return 0;
     bytes = (bytes + PAGE_SIZE - 1) & PAGE_MASK;
     uintptr_t start = hint & PAGE_MASK;
-    if(start < 0x10000000ULL)start = 0x10000000ULL;//下限: 避开 ELF/堆所在的低地址区
+    if(start < USER_MMAP_BASE)start = USER_MMAP_BASE;
     uintptr_t limit = (mm->start_stack > 0x20000000ULL) ? (mm->start_stack - 0x10000000ULL) : USER_VADDR_MAX;
     for(int iter = 0; iter < 8192; iter++){
         if(start + bytes > limit)return 0;
-        //VMA 链表按 vm_start 升序: 找第一个与 [start, start+bytes) 重叠的 VMA
         vm_area_t *hit = NULL;
         vm_area_t *vma;
         list_for_each_entry(vma, &mm->mmap, vm_list){
@@ -774,6 +799,18 @@ uintptr_t vmm_find_gap(mm_struct *mm, uintptr_t hint, uint64_t bytes){
         }
         if(!hit)return start;//这里是空洞
         start = (hit->vm_end + PAGE_SIZE - 1) & PAGE_MASK;//跳过该映射继续找
+    }
+    return 0;
+}
+
+//[start,end)是否与已有VMA重叠
+int vmm_range_overlap(mm_struct *mm, uintptr_t start, uintptr_t end){
+    if(!mm || start >= end)return 0;
+    vm_area_t *vma;
+    list_for_each_entry(vma, &mm->mmap, vm_list){
+        if(vma->vm_end <= start)continue;
+        if(vma->vm_start >= end)break;
+        return 1;
     }
     return 0;
 }
@@ -866,6 +903,7 @@ int vmm_munmap(mm_struct *mm, uintptr_t vaddr, uint64_t length){
         list_for_each_entry(w, &mm->mmap, vm_list){
             if(w->vm_end <= start || w->vm_start >= end)continue;
             if(w->vm_file)vmm_file_writeback(mm,w,start,end);
+            if(w->vm_anon)vmm_anon_writeback(mm,w,start,end);
         }
     }
     //解除映射并释放物理页
@@ -895,6 +933,7 @@ int vmm_munmap(mm_struct *mm, uintptr_t vaddr, uint64_t length){
             list_del(&vma->vm_list);
             mm->total_vm -= vma->vm_page_count;
             if(vma->vm_file)vmm_file_put(vma->vm_file);
+            if(vma->vm_anon)AnonPut(vma->vm_anon);
             Pmm_Free((void*)VIRT_TO_PHYS((uintptr_t)vma), 1);
         //VMA完全包含munmap范围，拆成左右两段
         }else if(vma->vm_start < start && vma->vm_end > end){
@@ -904,6 +943,11 @@ int vmm_munmap(mm_struct *mm, uintptr_t vaddr, uint64_t length){
             if(vma->vm_file){
                 right->vm_file  = vmm_file_get(vma->vm_file);
                 right->vm_pgoff = vma->vm_pgoff + (end - vstart) / PAGE_SIZE;
+            }
+            if(vma->vm_anon){
+                right->vm_anon = vma->vm_anon;
+                right->vm_anon_off = vma->vm_anon_off + (end - vstart);
+                AnonGet(right->vm_anon);
             }
             uint64_t removed = (end - start) / PAGE_SIZE;
             vma->vm_end = start;
@@ -923,6 +967,7 @@ int vmm_munmap(mm_struct *mm, uintptr_t vaddr, uint64_t length){
             vma->vm_page_count = (vma->vm_end - end) / PAGE_SIZE;
             mm->total_vm -= orig - vma->vm_page_count;
             if(vma->vm_file)vma->vm_pgoff += (end - vstart) / PAGE_SIZE;
+            if(vma->vm_anon)vma->vm_anon_off += (end - vstart);
         }
     }
     mm->mmap_cache = NULL;
@@ -961,6 +1006,7 @@ int vmm_mprotect(mm_struct *mm, uintptr_t vaddr, uint64_t length, uint64_t prot)
         if (vma->vm_end <= start || vma->vm_start >= end) continue;//无重叠
         uintptr_t vstart = vma->vm_start;
         if (!(prot & VM_WRITE) && (vma->vm_flags & VM_WRITE) && vma->vm_file)vmm_file_writeback(mm, vma, start, end);//去掉写权限前先把脏页写回
+        if (!(prot & VM_WRITE) && (vma->vm_flags & VM_WRITE) && vma->vm_anon)vmm_anon_writeback(mm, vma, start, end);
         if (vma->vm_start >= start && vma->vm_end <= end) {
             //完全包含: 整个VMA改权限
             vma->vm_flags = vm_flags_apply(vma->vm_flags, prot);
@@ -976,6 +1022,14 @@ int vmm_mprotect(mm_struct *mm, uintptr_t vaddr, uint64_t length, uint64_t prot)
                 right->vm_file  = vmm_file_get(vma->vm_file);
                 right->vm_pgoff = vma->vm_pgoff + (end - vstart) / PAGE_SIZE;
             }
+            if(vma->vm_anon){
+                mid->vm_anon = vma->vm_anon;
+                mid->vm_anon_off = vma->vm_anon_off + (start - vstart);
+                AnonGet(mid->vm_anon);
+                right->vm_anon = vma->vm_anon;
+                right->vm_anon_off = vma->vm_anon_off + (end - vstart);
+                AnonGet(right->vm_anon);
+            }
             vma->vm_end = start;//左段保留原flags
             vma_insert(mm, mid);
             vma_insert(mm, right);
@@ -988,6 +1042,11 @@ int vmm_mprotect(mm_struct *mm, uintptr_t vaddr, uint64_t length, uint64_t prot)
                 right->vm_file  = vmm_file_get(vma->vm_file);
                 right->vm_pgoff = vma->vm_pgoff + (start - vstart) / PAGE_SIZE;
             }
+            if(vma->vm_anon){
+                right->vm_anon = vma->vm_anon;
+                right->vm_anon_off = vma->vm_anon_off + (start - vstart);
+                AnonGet(right->vm_anon);
+            }
             vma->vm_end = start;
             vma_insert(mm, right);
         } else {
@@ -998,6 +1057,11 @@ int vmm_mprotect(mm_struct *mm, uintptr_t vaddr, uint64_t length, uint64_t prot)
             if (vma->vm_file) {
                 right->vm_file  = vmm_file_get(vma->vm_file);
                 right->vm_pgoff = vma->vm_pgoff + (end - vstart) / PAGE_SIZE;
+            }
+            if(vma->vm_anon){
+                right->vm_anon = vma->vm_anon;
+                right->vm_anon_off = vma->vm_anon_off + (end - vstart);
+                AnonGet(right->vm_anon);
             }
             vma->vm_end = end;
             vma->vm_flags = vm_flags_apply(vma->vm_flags, prot);

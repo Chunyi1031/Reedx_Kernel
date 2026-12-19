@@ -263,6 +263,20 @@ int64_t printk_kmsg_read_from(uint64_t *seq, char *buf, int64_t buflen){
 int64_t printk_klog_size(void){
 	return PRINTK_TEXT_BUFFER_SIZE;
 }
+
+//当前日志条目的文本总字节数
+int64_t printk_klog_unread_size(void){
+	uint64_t iflags = printk_save_irq();
+	cli();
+	int64_t total = 0;
+	for(int i = 0;i < info_count;i ++){
+		int idx = (info_head + i) % PRINTK_COUNT_MAX;
+		total += (int64_t)PRINTK_log_info[idx].length + 1;
+	}
+	printk_restore_irq(iflags);
+	if(total > PRINTK_TEXT_BUFFER_SIZE)total = PRINTK_TEXT_BUFFER_SIZE;
+	return total;
+}
 //当前最大日志序号
 uint64_t printk_kmsg_last_seq(void){
 	uint64_t iflags = printk_save_irq();

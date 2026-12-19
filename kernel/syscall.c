@@ -159,7 +159,7 @@ static long sys_getdents64(long fd, long buf, long count, long a4, long a5, long
 	(void)a4; (void)a5; (void)a6;
 	if(!current_task) return -EBADF;
 	if(count <= 0) return -EINVAL;
-	if(fd < 3 || fd >= MAX_FD || !current_task->files[fd].used) return -EBADF;
+	if(fd < 0 || fd >= MAX_FD || !current_task->files[fd].used) return -EBADF;
 	if(count > 32768) count = 32768;
 	int pages = (int)((count + 4095) / 4096);
 	void *kbuf = Pmm_MallocVirt(pages);
@@ -197,11 +197,47 @@ static inline _Bool fd_is_console(long fd){
 
 static void fs_sync_mapped(long fd){
 	if(!current_task || !current_task->mm)return;
-	if(fd < 3 || fd >= MAX_FD)return;
+	if(fd < 0 || fd >= MAX_FD)return;
 	if(!current_task->files[fd].used)return;
 	if(current_task->files[fd].anon)return;
 	if(!current_task->files[fd].inode)return;
 	vmm_sync_file(current_task->mm, &current_task->files[fd]);
+}
+
+//从匿名对象读并回写用户缓冲,单次最多8192字节
+static long anon_read_user(long fd, long buf, long count){
+	if(count <= 0)return 0;
+	char sbuf[512];
+	long cap = count > 8192 ? 8192 : count;
+	char *kb = sbuf;
+	int pages = 0;
+	if(cap > (long)sizeof(sbuf)){
+		pages = (int)((cap + PAGE_SIZE - 1) / PAGE_SIZE);
+		kb = (char*)Pmm_MallocVirt(pages);
+		if(!kb)return -ENOMEM;
+	}
+	long n = (long)AnonRead(current_task->files[fd].anon, kb, (uint64_t)cap);
+	if(n > 0 && copy_to_user((void*)buf, kb, (unsigned long)n))n = -EFAULT;
+	if(pages)Pmm_Free((void*)VIRT_TO_PHYS((uintptr_t)kb), pages);
+	return n;
+}
+
+//从用户缓冲写匿名对象, 单次最多 8192 字节
+static long anon_write_user(long fd, long buf, long count){
+	if(count <= 0)return 0;
+	char sbuf[512];
+	long cap = count > 8192 ? 8192 : count;
+	char *kb = sbuf;
+	int pages = 0;
+	if(cap > (long)sizeof(sbuf)){
+		pages = (int)((cap + PAGE_SIZE - 1) / PAGE_SIZE);
+		kb = (char*)Pmm_MallocVirt(pages);
+		if(!kb)return -ENOMEM;
+	}
+	long n = -EFAULT;
+	if(!copy_from_user(kb, (void*)buf, (unsigned long)cap))n = (long)AnonWrite(current_task->files[fd].anon, kb, (uint64_t)cap);
+	if(pages)Pmm_Free((void*)VIRT_TO_PHYS((uintptr_t)kb), pages);
+	return n;
 }
 
 /*
@@ -214,13 +250,7 @@ static long sys_read(long fd, long buf, long count, long a4, long a5, long a6){
 	if(count < 0)return -EINVAL;
 	if(!buf)return -EFAULT;
 	//匿名对象读
-	if(current_task && (fd >= 0) && (fd < MAX_FD) && current_task->files[fd].anon){
-		char abuf[512];
-		long n = (long)AnonRead(current_task->files[fd].anon, abuf, count < (long)sizeof(abuf) ? count : (long)sizeof(abuf));
-		if(n <= 0)return n;
-		if(copy_to_user((void*)buf, abuf, (unsigned long)n))return -EFAULT;
-		return n;
-	}
+	if(current_task && (fd >= 0) && (fd < MAX_FD) && current_task->files[fd].anon)return anon_read_user(fd, buf, count);
 	//键盘读取
 	if((fd == 0 && (!current_task || !current_task->files[0].used)) || (fd_is_console(fd) && (current_task->files[fd].flags & O_ACCMODE) != O_WRONLY)){
 		if(count == 0)return 0;
@@ -270,11 +300,14 @@ static long sys_read(long fd, long buf, long count, long a4, long a5, long a6){
 		long chunk = count - total;
 		if(chunk > (long)sizeof(kbuf))chunk = sizeof(kbuf);
 		uint64_t n;
+		_Bool stop_after = false;
 		//管道读取
 		if(current_task->files[fd].pipe){
-			long pr = pipeRead((struct pipe*)current_task->files[fd].pipe, kbuf, (uint64_t)chunk);
-			if(pr <= 0){ if(pr == 0)break; return pr; }
+			struct pipe *pp = (struct pipe*)current_task->files[fd].pipe;
+			long pr = pipeRead(pp, kbuf, (uint64_t)chunk, (current_task->files[fd].flags & O_NONBLOCK) ? 1 : 0);
+			if(pr <= 0){ if(pr == 0)break; return total ? total : pr; }//已有数据先返回
 			n = (uint64_t)pr;
+			if(!(pipeReady(pp) & 1))stop_after = true;//管道已空,不再等下一轮
 		//文件读取
 		}else{
 			n = FsRead(&current_task->files[fd], kbuf, (uint64_t)chunk);//读取内容
@@ -282,6 +315,7 @@ static long sys_read(long fd, long buf, long count, long a4, long a5, long a6){
 		}
 		if(copy_to_user((char*)buf + total, kbuf, n))return -EFAULT;//复制到用户空间
 		total += (long)n;
+		if(stop_after)break;
 		if(current_task->files[fd].inode){
 			uint32_t rd = (uint32_t)current_task->files[fd].inode->i_rdev;
 			if(MAJOR(rd) == 1 && MINOR(rd) == 11)break;
@@ -300,12 +334,7 @@ static long sys_write(long fd, long buf, long count, long a4, long a5, long a6){
 	if(count < 0) return -EINVAL;
 	if(!buf) return -EFAULT;
 	//匿名对象写
-	if(current_task && (fd >= 0) && (fd < MAX_FD) && current_task->files[fd].anon){
-		char abuf[512];
-		long n = count < (long)sizeof(abuf) ? count : (long)sizeof(abuf);
-		if(copy_from_user(abuf, (void*)buf, (unsigned long)n))return -EFAULT;
-		return (long)AnonWrite(current_task->files[fd].anon, abuf, n);
-	}
+	if(current_task && (fd >= 0) && (fd < MAX_FD) && current_task->files[fd].anon)return anon_write_user(fd, buf, count);
 	//输出到TTY
 	_Bool __con_out = fd_is_console(fd) && (current_task->files[fd].flags & O_ACCMODE) != O_RDONLY;
 	if(((fd == 1 || fd == 2) && (!current_task || !current_task->files[fd].used)) || __con_out) {
@@ -335,7 +364,7 @@ static long sys_write(long fd, long buf, long count, long a4, long a5, long a6){
 		uint64_t n;
 		//管道写入
 		if(current_task->files[fd].pipe){
-			long pw = pipeWrite((struct pipe*)current_task->files[fd].pipe, kbuf, (uint64_t)chunk);
+			long pw = pipeWrite((struct pipe*)current_task->files[fd].pipe, kbuf, (uint64_t)chunk, (current_task->files[fd].flags & O_NONBLOCK) ? 1 : 0);
 			if(pw == -EPIPE)SignalSend(current_task, SIGPIPE, SI_KERNEL, 0, 0);//写入已断管道，投递SIGPIPE
 			if(pw <= 0)return pw < 0 ? pw : -ENOSPC;
 			n = (uint64_t)pw;
@@ -357,7 +386,7 @@ static long sys_pread64(long fd, long buf, long count, long off, long a5, long a
 	(void)a5; (void)a6;
 	if(!current_task)return -EBADF;
 	if(count < 0)return -EINVAL;
-	if(fd < 3 || fd >= MAX_FD || !current_task->files[fd].used)return -EBADF;
+	if(fd < 0 || fd >= MAX_FD || !current_task->files[fd].used)return -EBADF;
 	fs_file_t *ff = &current_task->files[fd];
 	if((ff->flags & O_ACCMODE) == O_WRONLY)return -EBADF;
 	fs_sync_mapped(fd);
@@ -388,7 +417,7 @@ static long sys_pwrite64(long fd, long buf, long count, long off, long a5, long 
 	(void)a5; (void)a6;
 	if(!current_task)return -EBADF;
 	if(count < 0)return -EINVAL;
-	if(fd < 3 || fd >= MAX_FD || !current_task->files[fd].used)return -EBADF;
+	if(fd < 0 || fd >= MAX_FD || !current_task->files[fd].used)return -EBADF;
 	fs_file_t *ff = &current_task->files[fd];
 	if((ff->flags & O_ACCMODE) == O_RDONLY)return -EBADF;
 	if(!ff->anon && !ff->f)return -EINVAL;
@@ -442,11 +471,11 @@ static long sys_rt_sigprocmask(long how, long set, long oldset, long sigsetsize,
  * 打开文件
  */
 static long sys_open(long path, long flags, long mode, long a4, long a5, long a6){
-	(void)mode; (void)a4; (void)a5; (void)a6;
+	(void)a4; (void)a5; (void)a6;
 	if(!current_task)return -ENOENT;
 	//复制路径
-	char kpath[256];
-	if(strncpy_from_user(kpath, (void*)path, 256) < 0)return -EFAULT;
+	char kpath[512];
+	if(strncpy_from_user(kpath, (void*)path, 512) < 0)return -EFAULT;
 	if(((int)flags & O_TMPFILE) == O_TMPFILE)return -EOPNOTSUPP;//不支持O_TMPFILE, 让调用方用临时文件+rename降级
 	//分配文件描述符
 	int fd;
@@ -455,7 +484,7 @@ static long sys_open(long path, long flags, long mode, long a4, long a5, long a6
 	}
 	if (fd >= MAX_FD)return -ENFILE;
 	fs_file_t *f = &current_task->files[fd];
-	int or = FsOpen(kpath, (int)flags, f);//打开文件
+	int or = FsOpenMode(kpath, (int)flags, (int)mode, f);//打开文件
     if(or != 0)return or;
     return fd;
 }
@@ -945,11 +974,11 @@ static long sys_fchmodat(long dirfd, long path, long mode, long flags, long a5, 
 	if((flags & AT_EMPTY_PATH) && !kpath[0])
 		r = FsChmodFd((int)dirfd, (uint16_t)((long)mode & 07777));
 	else{
-		char full[256];
-		if(at_full_path(dirfd, kpath, full, (int)sizeof(full)) == 0)
-			r = FsChmod(full, (uint16_t)((long)mode & 07777));
-		else
-			r = FsChmod(kpath, (uint16_t)((long)mode & 07777));
+		char full[512];
+		long fr = at_full_path(dirfd, kpath, full, (int)sizeof(full));
+		if(fr == 0) r = FsChmod(full, (uint16_t)((long)mode & 07777));
+		else if(fr == -ENOSYS)r = FsChmod(kpath, (uint16_t)((long)mode & 07777));
+		else r = fr;
 	}
 	return r;
 }
@@ -1009,9 +1038,11 @@ static long sys_fchownat(long dirfd, long path, long uid, long gid, long flags, 
 		r = FsChownFd((int)dirfd, (uint32_t)uid, (uint32_t)gid);
 	}else{
 		int follow = ((long)flags & AT_SYMLINK_NOFOLLOW) ? 0 : 1;
-		char full[256];
-		if(at_full_path(dirfd, kpath, full, (int)sizeof(full)) == 0)r = do_chown(full, uid, gid, follow);
-		else r = do_chown(kpath, uid, gid, follow);
+		char full[512];
+		long fr = at_full_path(dirfd, kpath, full, (int)sizeof(full));
+		if(fr == 0)r = do_chown(full, uid, gid, follow);
+		else if(fr == -ENOSYS)r = do_chown(kpath, uid, gid, follow);
+		else r = fr;
 	}
 	return r;
 }
@@ -1043,7 +1074,15 @@ static long sys_mknodat(long dirfd, long path, long mode, long dev, long a5, lon
 	char name[MAX_NAME];
 	long r = at_split(dirfd, kpath, &dir, name, MAX_NAME);
 	if(r < 0 && r != -ENOSYS)return r;
-	if(r == -ENOSYS)return FsMknod(kpath, (uint16_t)mode, (uint32_t)dev);
+	if(r == -ENOSYS){
+		if((int)dirfd != AT_FDCWD && kpath[0] != '/'){
+			char full[512];
+			long fr = at_full_path(dirfd, kpath, full, (int)sizeof(full));
+			if(fr == 0)return FsMknod(full, (uint16_t)mode, (uint32_t)dev);
+			if(fr != -ENOSYS)return fr;
+		}
+		return FsMknod(kpath, (uint16_t)mode, (uint32_t)dev);
+	}
 	return FsMknodAt(dir, name, (uint16_t)mode, (uint32_t)dev);
 }
 
@@ -1097,13 +1136,25 @@ static long sys_rename(long oldpath, long newpath, long c, long a4, long a5, lon
 //从用户态拷路径到内核缓冲
 static long at_read_path(long path, char *kbuf, int bufsz){
 	if(!path)return -EFAULT;
-	if(strncpy_from_user(kbuf, (void*)path, bufsz) < 0)return -EFAULT;
+	long n = strncpy_from_user(kbuf, (void*)path, bufsz);
+	if(n < 0)return -EFAULT;
+	if(n >= bufsz - 1){
+		char c = 0;
+		if(copy_from_user(&c, (const char*)path + (bufsz - 1), 1))return -EFAULT;
+		if(c)return -ENAMETOOLONG;
+	}
 	if(kbuf[0] == '\0')return -ENOENT;
 	return 0;
 }
 static long at_read_path_allow_empty(long path, char *kbuf, int bufsz){
 	if(!path)return -EFAULT;
-	if(strncpy_from_user(kbuf, (void*)path, bufsz) < 0)return -EFAULT;
+	long n = strncpy_from_user(kbuf, (void*)path, bufsz);
+	if(n < 0)return -EFAULT;
+	if(n >= bufsz - 1){
+		char c = 0;
+		if(copy_from_user(&c, (const char*)path + (bufsz - 1), 1))return -EFAULT;
+		if(c)return -ENAMETOOLONG;
+	}
 	return 0;
 }
 static long at_split(long dirfd, const char *kpath, struct dentry **dir, char *name, int namesz){
@@ -1119,6 +1170,15 @@ static long at_split(long dirfd, const char *kpath, struct dentry **dir, char *n
 	memcpy(name, kpath, (size_t)len);
 	name[len] = '\0';
 	*dir = d;
+	return 0;
+}
+
+//路径里是否包含'/'
+static int at_has_slash(const char *p){
+	while(*p){
+		if(*p == '/')return 1;
+		p ++;
+	}
 	return 0;
 }
 
@@ -1156,8 +1216,21 @@ static long do_renameat(long olddirfd, long oldpath, long newdirfd, long newpath
 	long r2 = at_split(newdirfd, knew, &ndir, nname, MAX_NAME);
 	if(r2 < 0 && r2 != -ENOSYS)return r2;
 	long rr;
-	if(r == -ENOSYS || r2 == -ENOSYS)rr = FsRename(kold, knew, (int)flags);
-	else rr = FsRenameAt(odir, oname, ndir, nname, (int)flags);
+	if(r == -ENOSYS || r2 == -ENOSYS){
+		char ofull[512], nfull[512];
+		const char *ouse = kold, *nuse = knew;
+		if((int)olddirfd != AT_FDCWD && kold[0] != '/'){
+			long fr = at_full_path(olddirfd, kold, ofull, (int)sizeof(ofull));
+			if(fr == 0)ouse = ofull;
+			else if(fr != -ENOSYS)return fr;
+		}
+		if((int)newdirfd != AT_FDCWD && knew[0] != '/'){
+			long fr = at_full_path(newdirfd, knew, nfull, (int)sizeof(nfull));
+			if(fr == 0)nuse = nfull;
+			else if(fr != -ENOSYS)return fr;
+		}
+		rr = FsRename(ouse, nuse, (int)flags);
+	}else rr = FsRenameAt(odir, oname, ndir, nname, (int)flags);
 	return rr;
 }
 
@@ -1182,7 +1255,15 @@ static long sys_mkdirat(long dirfd, long path, long mode, long a4, long a5, long
 	char name[MAX_NAME];
 	long r = at_split(dirfd, kpath, &dir, name, MAX_NAME);
 	if(r < 0 && r != -ENOSYS)return r;
-	if(r == -ENOSYS)return sys_mkdir(path, mode, 0, 0, 0, 0);
+	if(r == -ENOSYS){
+		if((int)dirfd != AT_FDCWD && kpath[0] != '/'){
+			char full[512];
+			long fr = at_full_path(dirfd, kpath, full, (int)sizeof(full));
+			if(fr == 0)return FsMkdir(full, (int)mode);
+			if(fr != -ENOSYS)return fr;
+		}
+		return sys_mkdir(path, mode, 0, 0, 0, 0);
+	}
 	long fr = FsMkdirAt(dir, name, (int)mode);
 	return fr;
 }
@@ -1201,6 +1282,12 @@ static long sys_unlinkat(long dirfd, long path, long flags, long a4, long a5, lo
 	long r = at_split(dirfd, kpath, &dir, name, MAX_NAME);
 	if(r < 0 && r != -ENOSYS)return r;
 	if(r == -ENOSYS){
+		if((int)dirfd != AT_FDCWD && kpath[0] != '/'){
+			char full[512];
+			long fr = at_full_path(dirfd, kpath, full, (int)sizeof(full));
+			if(fr == 0)return FsUnlink(full, (flags & AT_REMOVEDIR) ? 1 : 0);
+			if(fr != -ENOSYS)return fr;
+		}
 		if(flags & AT_REMOVEDIR)return sys_rmdir(path, 0, 0, 0, 0, 0);
 		return sys_unlink(path, 0, 0, 0, 0, 0);
 	}
@@ -1272,28 +1359,28 @@ static long sys_newstat(long path, long buf, long a3, long a4, long a5, long a6)
  * int openat(int dirfd, const char *path, int flags, mode_t mode)
  */
 static long sys_openat(long dirfd, long path, long flags, long mode, long a5, long a6){
-	(void)mode; (void)a5; (void)a6;
+	(void)a5; (void)a6;
 	if(!current_task)return -ENOENT;
 	if(((int)flags & O_TMPFILE) == O_TMPFILE)return -EOPNOTSUPP;
-	char kpath[256];
-	long pr = at_read_path(path, kpath, 256);
+	char kpath[512];
+	long pr = at_read_path(path, kpath, 512);
 	if(pr)return pr;
 	long oret;
 	if((int)dirfd != AT_FDCWD && kpath[0] != '/'){
-		if(dirfd >= 0 && dirfd < MAX_FD && current_task->files[dirfd].used && current_task->files[dirfd].mnt){
-			char full[512];
-			if(at_full_path(dirfd, kpath, full, (int)sizeof(full)) == 0){
-				int fd;
-				for(fd = 3; fd < MAX_FD; fd++){
-					if(!current_task->files[fd].used)break;
-				}
-				if(fd >= MAX_FD)return -ENFILE;
-				int or = FsOpen(full, (int)flags, &current_task->files[fd]);
-				if(or != 0)oret = or;
-				else oret = fd;
-				return oret;
+		char full[1024];
+		long fr = at_full_path(dirfd, kpath, full, (int)sizeof(full));
+		if(fr == 0){
+			int fd;
+			for(fd = 3; fd < MAX_FD; fd++){
+				if(!current_task->files[fd].used)break;
 			}
+			if(fd >= MAX_FD)return -ENFILE;
+			int or = FsOpenMode(full, (int)flags, (int)mode, &current_task->files[fd]);
+			if(or != 0)oret = or;
+			else oret = fd;
+			return oret;
 		}
+		if(fr != -ENOSYS)return fr;
 	}
 	struct dentry *dir = NULL;
 	char name[MAX_NAME];
@@ -1307,7 +1394,7 @@ static long sys_openat(long dirfd, long path, long flags, long mode, long a5, lo
 	}
 	if(fd >= MAX_FD)return -ENFILE;
 	fs_file_t *f = &current_task->files[fd];
-	int or = FsOpenAt(dir,name,(int)flags,f);
+	int or = FsOpenAtMode(dir,name,(int)flags,(int)mode,f);
 	if(or != 0)return or;
 	if(!f->mnt){
 		f->mnt = current_task->files[dirfd].mnt;
@@ -1361,10 +1448,22 @@ static long sys_newfstatat(long dirfd, long path, long buf, long flags, long a5,
 		return 0;
 	}
 	if((int)dirfd != AT_FDCWD && kpath[0] != '/'){
+		if(at_has_slash(kpath)){
+			char full[512];
+			long lr = at_full_path(dirfd, kpath, full, (int)sizeof(full));
+			if(lr == 0){
+				stat_t st;
+				long r = (flags & AT_SYMLINK_NOFOLLOW) ? FsLstat(full, &st) : FsStat(full, &st);
+				if(r)return r;
+				if(copy_to_user((void*)buf, &st, sizeof(st)))return -EFAULT;
+				return 0;
+			}
+			if(lr != -ENOSYS)return lr;
+		}
 		struct dentry *dir = FsDirOfFd((int)dirfd);
 		if(!dir)return -ENOTDIR;
 		stat_t st;
-		long r = FsStatAt(dir,(char*)path,&st);
+		long r = FsStatAt(dir,kpath,&st);
 		if(r != 0)return r;
 		if(copy_to_user((void*)buf, &st, sizeof(st)))return -EFAULT;
 		return 0;
@@ -1379,7 +1478,7 @@ static long stat_of_fd(long fd, stat_t *st){
 	if(fd < 3 && !current_task->files[fd].used){
 		memset(st, 0, sizeof(*st));
 		st->st_dev = 1;
-		st->st_ino = (uint64_t)(uintptr_t)&current_task->files[fd];
+		st->st_ino = 0x10000000ULL + (uint64_t)fd;
 		st->st_nlink = 1;
 		st->st_mode = S_IFCHR | 0666;
 		st->st_rdev = MKDEV(4, 1);
@@ -1394,7 +1493,7 @@ static long stat_of_fd(long fd, stat_t *st){
 	if(current_task->files[fd].pipe){
 		memset(st, 0, sizeof(*st));
 		st->st_dev = 1;
-		st->st_ino = (uint64_t)(uintptr_t)current_task->files[fd].pipe;
+		st->st_ino = 0x20000000ULL + (uint64_t)pipeIno((struct pipe*)current_task->files[fd].pipe);
 		st->st_nlink = 1;
 		st->st_mode = S_IFIFO | 0600;
 		st->st_blksize = 4096;
@@ -1409,7 +1508,7 @@ static long stat_of_fd(long fd, stat_t *st){
 		anon_obj_t *ao = (anon_obj_t*)current_task->files[fd].anon;
 		memset(st, 0, sizeof(*st));
 		st->st_dev = 1;
-		st->st_ino = (uint64_t)(uintptr_t)current_task->files[fd].anon;
+		st->st_ino = 0x30000000ULL + (uint64_t)AnonIno(current_task->files[fd].anon);
 		st->st_nlink = 1;
 		st->st_blksize = 4096;
 		if(ao->kind == ANON_SOCKET){
@@ -1474,9 +1573,18 @@ static long sys_statx(long dirfd, long path, long flags, long mask, long buf, lo
 		if(strncpy_from_user(kpath, (void*)path, 256) < 0)return -EFAULT;
 		long r;
 		if((int)dirfd != AT_FDCWD && kpath[0] != '/'){
-			struct dentry *dir = FsDirOfFd((int)dirfd);
-			if(!dir)return -ENOTDIR;
-			r = FsStatAt(dir,kpath,&st);
+			long lr = -ENOSYS;
+			if(at_has_slash(kpath)){
+				char full[512];
+				lr = at_full_path(dirfd, kpath, full, (int)sizeof(full));
+				if(lr == 0)r = (flags & AT_SYMLINK_NOFOLLOW) ? FsLstat(full, &st) : FsStat(full, &st);
+				else if(lr != -ENOSYS)return lr;
+			}
+			if(lr != 0){
+				struct dentry *dir = FsDirOfFd((int)dirfd);
+				if(!dir)return -ENOTDIR;
+				r = FsStatAt(dir,kpath,&st);
+			}
 		}else if(flags & AT_SYMLINK_NOFOLLOW){
 			r = FsLstat(kpath,&st);
 		}else{
@@ -1544,13 +1652,22 @@ static long sys_faccessat(long dirfd, long path, long mode, long flags, long a5,
 		if(dirfd < 0 || dirfd >= MAX_FD || !current_task->files[dirfd].used)return -EBADF;
 		return 0;
 	}
-	struct dentry *dir = NULL;
-	char name[MAX_NAME];
-	long r = at_split(dirfd, kpath, &dir, name, MAX_NAME);
-	if(r < 0 && r != -ENOSYS)return r;
-	if(r == -ENOSYS)return sys_access(path, mode, 0, 0, 0, 0);
-	long fr = FsExistsAt(dir, name);
-	return fr;
+	int mask = 0;
+	if(mode & 4)mask |= MAY_READ;
+	if(mode & 2)mask |= MAY_WRITE;
+	if(mode & 1)mask |= MAY_EXEC;
+	if((int)dirfd != AT_FDCWD && kpath[0] != '/'){
+		if(at_has_slash(kpath)){
+			char full[512];
+			long fr = at_full_path(dirfd, kpath, full, (int)sizeof(full));
+			if(fr == 0)return FsAccess(full, mask);
+			if(fr != -ENOSYS)return fr;
+		}
+		struct dentry *dir = FsDirOfFd((int)dirfd);
+		if(!dir)return -ENOTDIR;
+		return FsExistsAt(dir, kpath);
+	}
+	return FsAccess(kpath, mask);
 }
 
 /*
@@ -1604,7 +1721,21 @@ static long sys_linkat(long olddirfd, long oldpath, long newdirfd, long newpath,
 	if(r < 0 && r != -ENOSYS)return r;
 	long r2 = at_split(newdirfd, knew, &ndir, nname, MAX_NAME);
 	if(r2 < 0 && r2 != -ENOSYS)return r2;
-	if(r == -ENOSYS || r2 == -ENOSYS)return FsLink(kold, knew, follow);
+	if(r == -ENOSYS || r2 == -ENOSYS){
+		char ofull[512], nfull[512];
+		const char *ouse = kold, *nuse = knew;
+		if((int)olddirfd != AT_FDCWD && kold[0] != '/'){
+			long fr = at_full_path(olddirfd, kold, ofull, (int)sizeof(ofull));
+			if(fr == 0)ouse = ofull;
+			else if(fr != -ENOSYS)return fr;
+		}
+		if((int)newdirfd != AT_FDCWD && knew[0] != '/'){
+			long fr = at_full_path(newdirfd, knew, nfull, (int)sizeof(nfull));
+			if(fr == 0)nuse = nfull;
+			else if(fr != -ENOSYS)return fr;
+		}
+		return FsLink(ouse, nuse, follow);
+	}
 	return FsLinkAt(odir, oname, ndir, nname);
 }
 
@@ -1636,7 +1767,15 @@ static long sys_symlinkat(long target, long newdirfd, long linkpath, long a4, lo
 	struct dentry *dir = NULL;
 	char name[MAX_NAME];
 	long r = at_split((int)newdirfd, kpath, &dir, name, MAX_NAME);
-	if(r == -ENOSYS)return FsSymlink(ktarget,kpath);
+	if(r == -ENOSYS){
+		if((int)newdirfd != AT_FDCWD && kpath[0] != '/'){
+			char full[512];
+			long fr = at_full_path(newdirfd, kpath, full, (int)sizeof(full));
+			if(fr == 0)return FsSymlink(ktarget, full);
+			if(fr != -ENOSYS)return fr;
+		}
+		return FsSymlink(ktarget,kpath);
+	}
 	if(r < 0)return r;
 	return FsSymlinkAt(dir, name, ktarget);
 }
@@ -1863,7 +2002,7 @@ static long sys_getsid(long pid, long a2, long a3, long a4, long a5, long a6){
 static long fd_write_kbuf(long fd, const char *kbuf, long len){
 	if(current_task->files[fd].anon)return (long)AnonWrite(current_task->files[fd].anon,kbuf,len);
 	if(current_task->files[fd].pipe){
-		long pw = pipeWrite((struct pipe*)current_task->files[fd].pipe, kbuf, (uint64_t)len);
+		long pw = pipeWrite((struct pipe*)current_task->files[fd].pipe, kbuf, (uint64_t)len, (current_task->files[fd].flags & O_NONBLOCK) ? 1 : 0);
 		if(pw == -EPIPE)SignalSend(current_task, SIGPIPE, SI_KERNEL, 0, 0);
 		if(pw <= 0)return pw < 0 ? pw : -ENOSPC;
 		return pw;
@@ -1890,7 +2029,7 @@ static long sys_writev(long fd, long iov, long iovcnt, long a4, long a5, long a6
 	if(!tty_out){
 		if(!current_task)return -EBADF;
 		if(fd < 0 || fd >= MAX_FD || !current_task->files[fd].used)return -EBADF;
-		if(current_task->files[fd].inode && (current_task->files[fd].inode->i_mode & S_IFMT) == S_IFREG && (current_task->files[fd].flags & O_ACCMODE) == O_RDONLY)return -EBADF;
+		if((current_task->files[fd].flags & O_ACCMODE) == O_RDONLY)return -EBADF;
 	}
 	while(base_idx < iovcnt){
 		long n = iovcnt - base_idx;
@@ -1901,7 +2040,7 @@ static long sys_writev(long fd, long iov, long iovcnt, long a4, long a5, long a6
 			uint64_t len = vec[i].iov_len;
 			if(!len)continue;
 			uintptr_t base = (uintptr_t)vec[i].iov_base;
-			if(base >= USER_VADDR_MAX || base + len > USER_VADDR_MAX)return total ? total : -EFAULT;
+			if(base >= USER_VADDR_MAX || len > (uint64_t)(USER_VADDR_MAX - base))return total ? total : -EFAULT;
 			uint64_t done = 0;
 			while(done < len){
 				uint64_t chunk = len - done;
@@ -2027,8 +2166,14 @@ static long sys_utimensat(long dirfd, long path, long times, long flags, long a5
 		if(dirfd < 0 || dirfd >= MAX_FD || !current_task->files[dirfd].used)return -EBADF;
 		return FsUtimeFd(&current_task->files[dirfd], at, mt, now);
 	}
-	//dirfd + 单级相对名
+	//dirfd + 相对名
 	if((int)dirfd != AT_FDCWD && kpath[0] != '/'){
+		if(at_has_slash(kpath)){
+			char full[512];
+			long fr = at_full_path(dirfd, kpath, full, (int)sizeof(full));
+			if(fr == 0)return FsUtime(full, at, mt, now);
+			if(fr != -ENOSYS)return fr;
+		}
 		struct dentry *dir = FsDirOfFd((int)dirfd);
 		if(!dir)return -ENOTDIR;
 		return FsUtimeAt(dir, kpath, at, mt, now);
@@ -2058,8 +2203,8 @@ static void rlim_init(void){
 		g_rlim[i].rlim_max = RLIM_INFINITY;
 	}
 	g_rlim[RLIMIT_CORE].rlim_cur     = 0;//默认不产生 core
-	g_rlim[RLIMIT_NOFILE].rlim_cur   = 1024;
-	g_rlim[RLIMIT_NOFILE].rlim_max   = 1048576;
+	g_rlim[RLIMIT_NOFILE].rlim_cur   = MAX_FD;
+	g_rlim[RLIMIT_NOFILE].rlim_max   = MAX_FD;
 	g_rlim[RLIMIT_STACK].rlim_cur    = 8ULL * 1024 * 1024;
 	g_rlim[RLIMIT_MEMLOCK].rlim_cur  = 8ULL * 1024 * 1024;
 	g_rlim[RLIMIT_MEMLOCK].rlim_max  = 8ULL * 1024 * 1024;
@@ -2080,6 +2225,11 @@ static int rlim_set(int resource, uint64_t cur, uint64_t max){
 	rlim_init();
 	if(resource < 0 || resource >= RLIMIT_NLIMITS)return -EINVAL;
 	if(cur > max)return -EINVAL;
+	//fd上限受MAX_FD限制
+	if(resource == RLIMIT_NOFILE){
+		if(cur > MAX_FD)cur = MAX_FD;
+		if(max > MAX_FD)max = MAX_FD;
+	}
 	g_rlim[resource].rlim_cur = cur;
 	g_rlim[resource].rlim_max = max;
 	return 0;
@@ -2154,8 +2304,10 @@ static uint64_t g_rng_state = 0;
  * 伪随机填充(GRND_NONBLOCK等标志忽略), 返回写入字节数
  */
 static long sys_getrandom(long buf, long len, long flags, long a4, long a5, long a6){
-	(void)flags; (void)a4; (void)a5; (void)a6;
-	if(!buf || len < 0)return -EFAULT;
+	(void)a4; (void)a5; (void)a6;
+	if(flags & ~(long)(0x1 | 0x2 | 0x4))return -EINVAL;
+	if(len < 0)return -EINVAL;
+	if(!buf && len > 0)return -EFAULT;
 	if(len == 0)return 0;
 	if(!g_rng_state)g_rng_state = rdtsc() | 1;
 	uint8_t kbuf[128];
@@ -2329,7 +2481,19 @@ static long sys_clock_nanosleep(long clk, long flags, long req, long rem, long a
 		if(delta <= 0)return 0;
 		ms = (uint64_t)delta / 1000000;
 	}
+	uint64_t t0 = SYSTEM_TimerTicks;
 	msleep(ms);
+	if(SignalPending()){
+		uint64_t elapsed = (SYSTEM_TimerTicks - t0) * 10;
+		uint64_t remain = (elapsed < ms) ? (ms - elapsed) : 0;
+		if(rem && !(flags & 1)){
+			timespec_t rt;
+			rt.tv_sec = (long)(remain / 1000);
+			rt.tv_nsec = (long)((remain % 1000) * 1000000L);
+			if(copy_to_user((void*)rem, &rt, sizeof(rt)))return -EFAULT;
+		}
+		return -EINTR;
+	}
 	if(rem){
 		timespec_t zero = {0, 0};
 		if(copy_to_user((void*)rem, &zero, sizeof(zero)))return -EFAULT;
@@ -2399,9 +2563,19 @@ static long sys_fcntl(long fd, long cmd, long arg, long a4, long a5, long a6){
 	case F_GETPIPE_SZ://1032
 		return 65536;
 	case F_ADD_SEALS://1033
-		return 0;
+	{
+		if(!real)return -EBADF;
+		fs_file_t *af = &current_task->files[fd];
+		if(!af->anon || ((anon_obj_t*)af->anon)->kind != ANON_MEMFD)return -EINVAL;
+		return AnonMemFdSetSeals(af->anon, (uint32_t)arg);
+	}
 	case F_GET_SEALS://1034
-		return 0;
+	{
+		if(!real)return -EBADF;
+		fs_file_t *af = &current_task->files[fd];
+		if(!af->anon || ((anon_obj_t*)af->anon)->kind != ANON_MEMFD)return -EINVAL;
+		return (long)AnonMemFdGetSeals(af->anon);
+	}
 	default:
 		return -EINVAL;
 	}
@@ -2412,6 +2586,8 @@ static long sys_fcntl(long fd, long cmd, long arg, long a4, long a5, long a6){
  */
 #define KPOLL_IN   0x001
 #define KPOLL_OUT  0x004
+#define KPOLL_ERR  0x008
+#define KPOLL_HUP  0x010
 #define KPOLL_NVAL 0x020
 #define KPOLL_MAX  64
 
@@ -2425,25 +2601,30 @@ static long sys_poll(long fds, long nfds, long timeout, long a4, long a5, long a
 		return 0;
 	}
 	if(!fds)return -EFAULT;
-	if(nfds > KPOLL_MAX)nfds = KPOLL_MAX;
-	kpollfd_t pfd[KPOLL_MAX];
-	unsigned long bytes = (unsigned long)nfds * sizeof(kpollfd_t);
-	if(copy_from_user(pfd, (void*)fds, bytes))return -EFAULT;
 	uint64_t start = SYSTEM_TimerTicks;
 	for(;;){
-		int ready = 0;
-		for(long i = 0; i < nfds; i++){
-			short ev = pfd[i].events;
-			short rv = 0;
-			if(pfd[i].fd >= 0)rv = PollFdReady(pfd[i].fd,ev);
-			rv &= (short)(ev | KPOLL_NVAL);//只上报调用者关心的事件(外加NVAL)
-			pfd[i].revents = rv;
-			if(rv)ready++;
+		long ready = 0;
+		//分批扫描用户pollfd数组
+		for(long base = 0; base < nfds; base += KPOLL_MAX){
+			long cnt = nfds - base;
+			if(cnt > KPOLL_MAX)cnt = KPOLL_MAX;
+			kpollfd_t pfd[KPOLL_MAX];
+			unsigned long bytes = (unsigned long)cnt * sizeof(kpollfd_t);
+			uintptr_t ub = (uintptr_t)fds + (uintptr_t)base * sizeof(kpollfd_t);
+			if(copy_from_user(pfd, (void*)ub, bytes))return -EFAULT;
+			long br = 0;
+			for(long i = 0; i < cnt; i++){
+				short ev = pfd[i].events;
+				short rv = 0;
+				if(pfd[i].fd >= 0)rv = PollFdReady(pfd[i].fd,ev);
+				rv &= (short)(ev | KPOLL_NVAL | KPOLL_ERR | KPOLL_HUP);//ERR/HUP/NVAL 总是上报
+				pfd[i].revents = rv;
+				if(rv)br++;
+			}
+			if(copy_to_user((void*)ub, pfd, bytes))return -EFAULT;
+			ready += br;
 		}
-		if(ready > 0){
-			if(copy_to_user((void*)fds, pfd, bytes))return -EFAULT;
-			return ready;
-		}
+		if(ready > 0)return ready;
 		int64_t left = -1;
 		if(timeout >= 0){
 			uint64_t elapsed = (SYSTEM_TimerTicks - start) * 10;
@@ -2481,9 +2662,12 @@ typedef struct __attribute__((packed)) kepoll_event_user {
 
 //int epoll_create1(int flags)
 static long sys_epoll_create1(long flags, long a2, long a3, long a4, long a5, long a6){
-	(void)flags; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6;
+	(void)a2; (void)a3; (void)a4; (void)a5; (void)a6;
 	if(!current_task)return -EBADF;
-	return EpollCreate();
+	if(flags & ~(long)O_CLOEXEC)return -EINVAL;
+	int fd = EpollCreate();
+	if(fd >= 0 && (flags & O_CLOEXEC))current_task->files[fd].flags |= O_CLOEXEC;
+	return fd;
 }
 
 //int epoll_ctl(int epfd, int op, int fd, struct epoll_event *event)
@@ -2811,8 +2995,8 @@ static long sys_prctl(long option, long a2, long a3, long a4, long a5, long a6){
 		case 15:{//PR_SET_NAME
 			if(!current_task)return -EINVAL;
 			char name[16];
-			if(copy_from_user(name, (void*)a2, sizeof(name)))return -EFAULT;
-			name[sizeof(name) - 1] = 0;
+			memset(name, 0, sizeof(name));
+			if(strncpy_from_user(name, (const void*)a2, sizeof(name)) < 0)return -EFAULT;
 			memcpy(current_task->name, name, sizeof(name));
 			return 0;
 		}
@@ -2823,7 +3007,6 @@ static long sys_prctl(long option, long a2, long a3, long a4, long a5, long a6){
 		}
 		case 22:  //PR_SET_SECCOMP: 暂不过滤系统调用
 		case 23:  //PR_CAPBSET_DROP: 不记账,直接接受
-		case 38:  //PR_SET_NO_NEW_PRIVS
 		case 36:  //PR_SET_CHILD_SUBREAPER
 		case 8:   //PR_SET_KEEPCAPS
 		case 28:  //PR_SET_SECUREBITS
@@ -2859,13 +3042,14 @@ static long sys_prctl(long option, long a2, long a3, long a4, long a5, long a6){
 		}
 		case 24:  //PR_CAPBSET_READ: 声称拥有全部能力
 			return 1;
-		case 39:{//PR_GET_NO_NEW_PRIVS
-			if(a2){
-				int v = 0;
-				if(copy_to_user((void*)a2, &v, sizeof(v)))return -EFAULT;
-			}
+		case 38:{//PR_SET_NO_NEW_PRIVS
+			if(!current_task)return -EINVAL;
+			if(a2 != 1)return -EINVAL;
+			current_task->no_new_privs = 1;
 			return 0;
 		}
+		case 39://PR_GET_NO_NEW_PRIVS
+			return current_task ? current_task->no_new_privs : 0;
 		case 37:{//PR_GET_CHILD_SUBREAPER
 			if(a2){
 				int v = 0;
@@ -2902,11 +3086,16 @@ static long sys_gettid(long a, long b, long c, long a4, long a5, long a6){
  * 单核, 返回1个CPU
  */
 static long sys_sched_getaffinity(long pid, long cpusetsize, long mask, long a4, long a5, long a6){
-	(void)pid; (void)a4; (void)a5; (void)a6;
-	if(!mask || cpusetsize <= 0)return -EFAULT;
-	uint8_t one = 0x01;
-	if(copy_to_user((void*)mask, &one, 1))return -EFAULT;
-	return 1;
+	(void)a4; (void)a5; (void)a6;
+	if(cpusetsize < 8)return -EINVAL;
+	if(!mask)return -EFAULT;
+	if(pid != 0){
+		task_struct *t = TaskFind((pid_t)pid);
+		if(!t)return -ESRCH;
+	}
+	uint64_t cm = 1;//只有CPU0
+	if(copy_to_user((void*)mask, &cm, sizeof(cm)))return -EFAULT;
+	return (long)sizeof(cm);
 }
 /*DeepSeek V4 Pro-END*/
 
@@ -2919,7 +3108,19 @@ static long sys_nanosleep(long req, long rem, long unused, long a4, long a5, lon
 	if (copy_from_user(&ts, (void*)req, sizeof(ts))) return -EFAULT;
 	if (ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000L) return -EINVAL;
 	uint64_t ms = (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000;
+	uint64_t t0 = SYSTEM_TimerTicks;
 	msleep(ms);
+	if(SignalPending()){
+		uint64_t elapsed = (SYSTEM_TimerTicks - t0) * 10;
+		uint64_t remain = (elapsed < ms) ? (ms - elapsed) : 0;
+		if(rem){
+			timespec_t rt;
+			rt.tv_sec = (long)(remain / 1000);
+			rt.tv_nsec = (long)((remain % 1000) * 1000000L);
+			if(copy_to_user((void*)rem, &rt, sizeof(rt)))return -EFAULT;
+		}
+		return -EINTR;
+	}
 	if (rem) {
 		timespec_t zero = {0, 0};
 		if (copy_to_user((void*)rem, &zero, sizeof(zero))) return -EFAULT;
@@ -3037,8 +3238,9 @@ static long sys_syslog(long type, long bufp, long len, long a4, long a5, long a6
 	case SYSLOG_ACTION_CONSOLE_LEVEL:
 		return 0;
 	case SYSLOG_ACTION_SIZE_BUFFER:
-	case SYSLOG_ACTION_SIZE_UNREAD:
 		return (long)printk_klog_size();
+	case SYSLOG_ACTION_SIZE_UNREAD:
+		return (long)printk_klog_unread_size();
 	case SYSLOG_ACTION_CLEAR:
 		printk_klog_clear();
 		return 0;
@@ -3206,7 +3408,7 @@ long sys_waitpid(long pid, long wstatus, long options, long a4, long a5, long a6
 	(void)a4; (void)a5; (void)a6;
 	if(!current_task || !current_task->mm)return -ECHILD;
 	pid_t child_pid = (pid_t)pid;
-	if(child_pid == 0 || child_pid < -1)return -EINVAL;
+	if(child_pid == 0 || child_pid < -1)child_pid = -1;
 	task_struct *zombie;
 	for(;;){
 		if(child_pid <= 0 && !TaskHasChild(current_task->pid) && !PtraceHasTracee(current_task->pid))return -ECHILD;
@@ -3240,6 +3442,17 @@ long sys_waitpid(long pid, long wstatus, long options, long a4, long a5, long a6
 		if(options & WNOHANG)return 0;
 		//已被要求致命终止就不能再睡下去
 		if(current_task->sigpending & (1ULL << SIGKILL))UserTaskExit(128 + SIGKILL);
+		//有可投递信号则中断等待
+		if(SignalPending()){
+			if(current_task->wait_node.prev && current_task->wait_node.next){
+				current_task->wait_node.prev->next = current_task->wait_node.next;
+				current_task->wait_node.next->prev = current_task->wait_node.prev;
+				current_task->wait_node.prev = NULL;
+				current_task->wait_node.next = NULL;
+			}
+			current_task->state = TASK_RUNNING;
+			return -EINTR;
+		}
 		//4.挂到当前任务的子进程等待队列
 		wait_queue_head_t *wq = &current_task->child_wq;
 		current_task->wait_node.prev = wq->prev;
@@ -3309,6 +3522,16 @@ static long sys_waitid(long idtype, long id, long infop, long options, long rusa
 				if(copy_to_user((void*)infop, si, sizeof(si)))return -EFAULT;
 			}
 			return 0;
+		}
+		if(SignalPending()){
+			if(current_task->wait_node.prev && current_task->wait_node.next){
+				current_task->wait_node.prev->next = current_task->wait_node.next;
+				current_task->wait_node.next->prev = current_task->wait_node.prev;
+				current_task->wait_node.prev = NULL;
+				current_task->wait_node.next = NULL;
+			}
+			current_task->state = TASK_RUNNING;
+			return -EINTR;
 		}
 		//挂到子进程等待队列,被子进程退出唤醒
 		wait_queue_head_t *wq = &current_task->child_wq;
@@ -3537,7 +3760,8 @@ static long sys_brk(long addr, long a2, long a3, long a4, long a5, long a6){
 	uintptr_t cur = (mm->brk < mm->start_brk) ? mm->start_brk : mm->brk;
 	if(new_brk == 0)return (long)cur;//为0时查询当前brk
 	if(new_brk < mm->start_brk)return (long)cur;//不能低于start_brk
-	if(new_brk > 0x10000000ULL)return (long)cur;//不能越过mmap区下限
+	if(new_brk >= USER_MMAP_BASE)return (long)cur;//不能越过mmap区下限
+	if(new_brk > cur && vmm_range_overlap(mm, cur, new_brk))return (long)cur;//新堆不能压到已有映射
 	if(new_brk < cur){
 		uintptr_t start = (new_brk + PAGE_SIZE - 1) & PAGE_MASK;
 		uintptr_t end = (cur + PAGE_SIZE - 1) & PAGE_MASK;
@@ -3575,7 +3799,7 @@ static long sys_mmap(long addr, long length, long prot, long flags, long fd, lon
 	fs_file_t *ff = NULL;
 	if((long)fd >= 0 && !(flags & MAP_ANONYMOUS)){
 		//校验fd与权限
-		if(fd < 3 || fd >= MAX_FD || !current_task->files[fd].used)return -EBADF;
+		if(fd < 0 || fd >= MAX_FD || !current_task->files[fd].used)return -EBADF;
 		if((current_task->files[fd].flags & O_ACCMODE) == O_WRONLY)return -EACCES;
 		ff = &current_task->files[fd];
 		if(!ff->anon && !ff->f)return -ENODEV;//管道/控制台等没有可映射的存储对象
@@ -3622,6 +3846,14 @@ static long sys_mmap(long addr, long length, long prot, long flags, long fd, lon
 	if(vmm_mmap(current_task->mm, vaddr, (uint64_t)length, vm_flags)) return -ENOMEM;
 	//匿名对象,仍用一次性复制,保持原有行为
 	if(ff && ff->anon){
+		if(flags & MAP_SHARED){
+			vm_area_t *av = find_vma(current_task->mm, vaddr);
+			if(av){
+				av->vm_anon = ff->anon;
+				av->vm_anon_off = (uint64_t)offset;
+				AnonGet(ff->anon);
+			}
+		}
 		uint64_t remain = (uint64_t)length;
 		uint64_t off = 0;
 		const uint64_t BIG = 32 * PAGE_SIZE;
@@ -3664,6 +3896,7 @@ static long sys_munmap(long addr, long length, long a3, long a4, long a5, long a
 	(void)a3; (void)a4; (void)a5; (void)a6;
 	if(!current_task || !current_task->mm)return -EINVAL;
 	if(length <= 0)return -EINVAL;
+	if((uintptr_t)addr & (PAGE_SIZE - 1))return -EINVAL;
 	if((uintptr_t)addr >= USER_VADDR_MAX)return -ENOMEM;//REEDX-202610-002修复:地址必须用户态
 	return vmm_munmap(current_task->mm, (uintptr_t)addr, (uint64_t)length);
 }
@@ -3675,6 +3908,7 @@ static long sys_mprotect(long addr, long len, long prot, long a4, long a5, long 
 	(void)a4; (void)a5; (void)a6;
 	if(!current_task || !current_task->mm)return -ENOMEM;
 	if(len <= 0)return -EINVAL;
+	if((uintptr_t)addr & (PAGE_SIZE - 1))return -EINVAL;
 	if((uintptr_t)addr >= USER_VADDR_MAX)return -ENOMEM;//REEDX-202610-001修复:地址必须用户态
 	uint64_t vm_flags = 0;
 	if(prot & PROT_READ) vm_flags |= VM_READ;
@@ -3762,6 +3996,7 @@ static long sys_timerfd_settime(long fd, long flags, long newv, long oldv, long 
 	struct k_itimerspec ns;
 	if(copy_from_user(&ns, (void*)newv, sizeof(ns)))return -EFAULT;
 	if((ns.interval_sec < 0) || (ns.interval_nsec < 0) || (ns.value_sec < 0) || (ns.value_nsec < 0))return -EINVAL;
+	if(ns.interval_nsec >= 1000000000L || ns.value_nsec >= 1000000000L)return -EINVAL;
 	//先取旧值再装载
 	if(oldv){
 		uint64_t ov = 0,oi = 0;
@@ -3879,12 +4114,20 @@ static long sk_copy_path(long uaddr, long addrlen, char *out, int outsz){
 	if(len <= 0)return -EINVAL;
 	if(len > outsz - 2)len = outsz - 2;
 	memcpy(out,ka.sun_path,(unsigned long)len);
-	if(len > 1 && out[0] == '\0'){
-		for(int i = 1; i < len; i ++)out[i - 1] = out[i];
-		out[0] = '@';
-		len --;
-	}
+	if(len > 1 && out[0] == '\0')out[0] = '@';//抽象地址: 首字节NUL换成'@'
 	out[len] = 0;
+	return 0;
+}
+
+//把内核sockaddr回写给用户
+static long sockaddr_to_user(long uaddr, long uaddrlen, const void *ka, int klen){
+	if(!uaddr || !uaddrlen)return -EFAULT;
+	int ulen = 0;
+	if(copy_from_user(&ulen, (void*)uaddrlen, sizeof(ulen)))return -EFAULT;
+	if(ulen < 0)return -EINVAL;
+	int n = ulen < klen ? ulen : klen;
+	if(n > 0 && copy_to_user((void*)uaddr, ka, (unsigned long)n))return -EFAULT;
+	if(copy_to_user((void*)uaddrlen, &klen, sizeof(klen)))return -EFAULT;
 	return 0;
 }
 
@@ -3977,15 +4220,14 @@ static long sys_connect(long fd, long uaddr, long addrlen, long a4, long a5, lon
  */
 static long sys_accept(long fd, long uaddr, long uaddrlen, long flags, long a5, long a6){
 	(void)a5; (void)a6;
+	if(flags & ~(long)(0x800 | 0x80000))return -EINVAL;
 	int nfd = SockAccept((int)fd);
 	if(nfd < 0)return nfd;
 	if(current_task && nfd >= 0 && nfd < MAX_FD){
 		if(flags & 0x800)current_task->files[nfd].flags |= O_NONBLOCK;
 		if(flags & 0x80000)current_task->files[nfd].flags |= O_CLOEXEC;
 	}
-	if(uaddr && uaddrlen){
-		int ulen = 0;
-		if(copy_from_user(&ulen, (void*)uaddrlen, sizeof(ulen)))return -EFAULT;
+	if(uaddr){
 		ksockaddr_un_t ka;
 		int len = 0;
 		memset(&ka, 0, sizeof(ka));
@@ -3993,9 +4235,7 @@ static long sys_accept(long fd, long uaddr, long uaddrlen, long flags, long a5, 
 		SockGetName(nfd, &ka, &len, false);
 		if(len <= 0)len = (int)sizeof(uint16_t);
 		if(len > (int)sizeof(ka))len = (int)sizeof(ka);
-		if(ulen > len)ulen = len;
-		if(ulen > 0 && copy_to_user((void*)uaddr, &ka, (unsigned long)ulen))return -EFAULT;
-		if(copy_to_user((void*)uaddrlen, &len, sizeof(int)))return -EFAULT;
+		if(sockaddr_to_user(uaddr, uaddrlen, &ka, len))return -EFAULT;
 	}
 	return nfd;
 }
@@ -4042,10 +4282,7 @@ static long sys_getsockname(long fd, long uaddr, long uaddrlen, long a4, long a5
 		ka.sun_family = AF_UNIX;
 		len = (int)sizeof(ka.sun_family);
 	}
-	if(copy_to_user((void*)uaddr, &ka, sizeof(ka)))return -EFAULT;
-	int out = len;
-	if(copy_to_user((void*)uaddrlen, &out, sizeof(out)))return -EFAULT;
-	return 0;
+	return sockaddr_to_user(uaddr, uaddrlen, &ka, len);
 }
 
 /*
@@ -4059,10 +4296,7 @@ static long sys_getpeername(long fd, long uaddr, long uaddrlen, long a4, long a5
 	int len = 0;
 	int r = SockGetName((int)fd, &ka, &len, true);
 	if(r)return r;
-	if(copy_to_user((void*)uaddr, &ka, sizeof(ka)))return -EFAULT;
-	int out = len;
-	if(copy_to_user((void*)uaddrlen, &out, sizeof(out)))return -EFAULT;
-	return 0;
+	return sockaddr_to_user(uaddr, uaddrlen, &ka, len);
 }
 
 /*
@@ -4071,10 +4305,14 @@ static long sys_getpeername(long fd, long uaddr, long uaddrlen, long a4, long a5
  */
 static long sys_setsockopt(long fd, long level, long optname, long uval, long ulen, long a6){
 	(void)a6;
+	if(ulen < 0)return -EINVAL;
+	if(!uval && ulen > 0)return -EFAULT;
 	char buf[64];
+	memset(buf, 0, sizeof(buf));
 	if(uval && ulen > 0){
 		long n = ulen < (long)sizeof(buf) ? ulen : (long)sizeof(buf);
 		if(copy_from_user(buf, (void*)uval, (unsigned long)n))return -EFAULT;
+		ulen = n;
 	}
 	return SockSetOpt((int)fd, (int)level, (int)optname, buf, (int)ulen);
 }
@@ -4089,10 +4327,13 @@ static long sys_getsockopt(long fd, long level, long optname, long uval, long ul
 	int len = 0;
 	if(copy_from_user(&len, (void*)ulen, sizeof(len)))return -EFAULT;
 	char buf[64];
+	memset(buf, 0, sizeof(buf));
 	if(len < 0)return -EINVAL;
 	if(len > (int)sizeof(buf))len = (int)sizeof(buf);
 	int r = SockGetOpt((int)fd, (int)level, (int)optname, buf, &len);
 	if(r)return r;
+	if(len < 0)len = 0;
+	if(len > (int)sizeof(buf))len = (int)sizeof(buf);
 	if(copy_to_user((void*)uval, buf, (unsigned long)len))return -EFAULT;
 	if(copy_to_user((void*)ulen, &len, sizeof(len)))return -EFAULT;
 	return 0;
@@ -4100,17 +4341,33 @@ static long sys_getsockopt(long fd, long level, long optname, long uval, long ul
 
 static long sk_send_common(long fd, long buf, long len){
 	if(len < 0)return -EINVAL;
-	char kbuf[512];
+	if(len == 0)return 0;
+	char sbuf[512];
+	long cap = len > 8192 ? 8192 : len;
+	char *kbuf = sbuf;
+	int pages = 0;
+	if(cap > (long)sizeof(sbuf)){
+		pages = (int)((cap + PAGE_SIZE - 1) / PAGE_SIZE);
+		kbuf = (char*)Pmm_MallocVirt(pages);
+		if(!kbuf)return -ENOMEM;
+	}
 	long total = 0;
 	while(total < len){
 		long chunk = len - total;
-		if(chunk > (long)sizeof(kbuf))chunk = (long)sizeof(kbuf);
-		if(copy_from_user(kbuf, (void*)(buf + total), (unsigned long)chunk))return -EFAULT;
+		if(chunk > cap)chunk = cap;
+		if(copy_from_user(kbuf, (void*)(buf + total), (unsigned long)chunk)){
+			if(pages)Pmm_Free((void*)VIRT_TO_PHYS((uintptr_t)kbuf), pages);
+			return -EFAULT;
+		}
 		int64_t n = SockSend((int)fd, kbuf, (uint64_t)chunk);
-		if(n < 0)return total ? total : (long)n;
+		if(n < 0){
+			if(pages)Pmm_Free((void*)VIRT_TO_PHYS((uintptr_t)kbuf), pages);
+			return total ? total : (long)n;
+		}
 		total += (long)n;
 		if(n < chunk)break;
 	}
+	if(pages)Pmm_Free((void*)VIRT_TO_PHYS((uintptr_t)kbuf), pages);
 	return total;
 }
 
@@ -4139,21 +4396,42 @@ static long sys_sendto(long fd, long buf, long len, long flags, long a5, long a6
 		memset(&ka, 0, sizeof(ka));
 		long n = (a6 > 0 && a6 < (long)sizeof(ka)) ? a6 : (long)sizeof(ka);
 		if(copy_from_user(&ka, (void*)a5, (unsigned long)n))return -EFAULT;
-		if(ka.sun_family == AF_UNIX && ka.sun_path[0]){
+		if(ka.sun_family == AF_UNIX && n > (long)sizeof(uint16_t)){
 			int pl = (int)n - (int)sizeof(uint16_t);
 			if(pl > (int)sizeof(dst) - 1)pl = (int)sizeof(dst) - 1;
 			if(pl > 0){
-				memcpy(dst, ka.sun_path, (unsigned long)pl);
-				dst[pl] = 0;
-				have_dst = true;
+				if(ka.sun_path[0] == '\0'){
+					if(pl > 1){
+						dst[0] = '@';
+						memcpy(dst + 1, ka.sun_path + 1, (unsigned long)pl - 1);
+						dst[pl] = 0;
+						have_dst = true;
+					}
+				}else{
+					memcpy(dst, ka.sun_path, (unsigned long)pl);
+					dst[pl] = 0;
+					have_dst = true;
+				}
 			}
 		}
 	}
 	if(!have_dst)return sk_send_common(fd, buf, len);
-	char kbuf[1024];
-	long n = len < (long)sizeof(kbuf) ? len : (long)sizeof(kbuf);
-	if(copy_from_user(kbuf, (void*)buf, (unsigned long)n))return -EFAULT;
-	return (long)SockSendTo((int)fd, kbuf, (uint64_t)n, dst);
+	long want = len > 8192 ? 8192 : len;
+	char sbuf[512];
+	int pages = 0;
+	char *kbuf = sbuf;
+	if(want > (long)sizeof(sbuf)){
+		pages = (int)((want + PAGE_SIZE - 1) / PAGE_SIZE);
+		kbuf = (char*)Pmm_MallocVirt(pages);
+		if(!kbuf)return -ENOMEM;
+	}
+	if(copy_from_user(kbuf, (void*)buf, (unsigned long)want)){
+		if(pages)Pmm_Free((void*)VIRT_TO_PHYS((uintptr_t)kbuf), pages);
+		return -EFAULT;
+	}
+	long r = (long)SockSendTo((int)fd, kbuf, (uint64_t)want, dst);
+	if(pages)Pmm_Free((void*)VIRT_TO_PHYS((uintptr_t)kbuf), pages);
+	return r;
 }
 
 /*
@@ -4167,21 +4445,39 @@ static long sys_recvfrom(long fd, long buf, long len, long flags, long a5, long 
 		int64_t plen = SockRecvPeek((int)fd, NULL, 0);
 		if(plen <= 0)return (long)plen;
 		if((flags & MSG_TRUNC) || !buf)return (long)plen;
-		char pbuf[512];
-		long want = len < (long)sizeof(pbuf) ? len : (long)sizeof(pbuf);
+		long want = len > 8192 ? 8192 : len;
+		char sbuf[512];
+		int pages = 0;
+		char *pbuf = sbuf;
+		if(want > (long)sizeof(sbuf)){
+			pages = (int)((want + PAGE_SIZE - 1) / PAGE_SIZE);
+			pbuf = (char*)Pmm_MallocVirt(pages);
+			if(!pbuf)return -ENOMEM;
+		}
 		int64_t n = SockRecvPeek((int)fd, pbuf, (uint64_t)want);
-		if(n <= 0)return (long)n;
-		long out = (long)n < len ? (long)n : len;
-		if(copy_to_user((void*)buf, pbuf, (unsigned long)out))return -EFAULT;
-		return out;
+		if(n > 0){
+			long out = (long)n < len ? (long)n : len;
+			if(copy_to_user((void*)buf, pbuf, (unsigned long)out))n = -EFAULT;
+			else n = out;
+		}
+		if(pages)Pmm_Free((void*)VIRT_TO_PHYS((uintptr_t)pbuf), pages);
+		return (long)n;
 	}
-	char kbuf[512];
-	long want = len < (long)sizeof(kbuf) ? len : (long)sizeof(kbuf);
+	long want = len > 8192 ? 8192 : len;
+	char sbuf[512];
+	int pages = 0;
+	char *kbuf = sbuf;
+	if(want > (long)sizeof(sbuf)){
+		pages = (int)((want + PAGE_SIZE - 1) / PAGE_SIZE);
+		kbuf = (char*)Pmm_MallocVirt(pages);
+		if(!kbuf)return -ENOMEM;
+	}
 	char from[108];
 	from[0] = 0;
 	int64_t rn = SockRecvFrom((int)fd, kbuf, (uint64_t)want, from);
+	if(rn > 0 && copy_to_user((void*)buf, kbuf, (unsigned long)rn))rn = -EFAULT;
+	if(pages)Pmm_Free((void*)VIRT_TO_PHYS((uintptr_t)kbuf), pages);
 	if(rn <= 0)return (long)rn;
-	if(copy_to_user((void*)buf, kbuf, (unsigned long)rn))return -EFAULT;
 	if(a5){
 		ksockaddr_un_t ka;
 		memset(&ka, 0, sizeof(ka));
@@ -4189,11 +4485,8 @@ static long sys_recvfrom(long fd, long buf, long len, long flags, long a5, long 
 		int pl = (int)strlen(from);
 		if(pl > (int)sizeof(ka.sun_path) - 1)pl = (int)sizeof(ka.sun_path) - 1;
 		memcpy(ka.sun_path, from, (unsigned long)pl);
-		if(copy_to_user((void*)a5, &ka, sizeof(ka)))return -EFAULT;
-		if(a6){
-			int alen = (int)(sizeof(uint16_t) + pl + 1);
-			if(copy_to_user((void*)a6, &alen, sizeof(alen)))return -EFAULT;
-		}
+		int alen = (int)(sizeof(uint16_t) + pl + 1);
+		if(sockaddr_to_user(a5, a6, &ka, alen))return -EFAULT;
 	}
 	return (long)rn;
 }
@@ -4215,10 +4508,14 @@ static long sys_sendmsg(long fd, long msg, long flags, long a4, long a5, long a6
 		memset(&ka, 0, sizeof(ka));
 		long n = mh.namelen < (long)sizeof(ka) ? (long)mh.namelen : (long)sizeof(ka);
 		if(copy_from_user(&ka, mh.name, (unsigned long)n))return -EFAULT;
-		if(ka.sun_family == AF_UNIX){
+		if(ka.sun_family == AF_UNIX && n > (long)sizeof(uint16_t)){
 			int pl = (int)n - (int)sizeof(uint16_t);
 			if(pl > (int)sizeof(dst) - 1)pl = (int)sizeof(dst) - 1;
-			if(pl > 0){ memcpy(dst, ka.sun_path, (unsigned long)pl); dst[pl] = 0; }
+			if(pl > 0){
+				if(ka.sun_path[0] == '\0'){
+					if(pl > 1){ dst[0] = '@'; memcpy(dst + 1, ka.sun_path + 1, (unsigned long)pl - 1); dst[pl] = 0; }
+				}else{ memcpy(dst, ka.sun_path, (unsigned long)pl); dst[pl] = 0; }
+			}
 		}else if(ka.sun_family == AF_NETLINK){
 			ksockaddr_nl_t nl;
 			memset(&nl, 0, sizeof(nl));
@@ -4240,9 +4537,13 @@ static long sys_sendmsg(long fd, long msg, long flags, long a4, long a5, long a6
 			return -EFAULT;
 		}
 	}
+	char dummy = 0;
 	if(!mh.iov || mh.iovlen == 0){
+		int64_t n;
+		if(SockIsNetlink((int)fd))n = SockNetlinkSend((int)fd, &dummy, 0, nl_groups, nl_pid);
+		else n = SockSendMsg((int)fd, &dummy, 0, ctl, ctllen, dst[0] ? dst : NULL, (int)(flags & MSG_DONTWAIT));
 		if(ctl)Pmm_Free((void*)VIRT_TO_PHYS((uintptr_t)ctl), 1);
-		return 0;
+		return (long)n;
 	}
 	if(mh.iovlen > SENDMSG_IOV_MAX){
 		if(ctl)Pmm_Free((void*)VIRT_TO_PHYS((uintptr_t)ctl), 1);
@@ -4260,8 +4561,11 @@ static long sys_sendmsg(long fd, long msg, long flags, long a4, long a5, long a6
 		if(want > SENDMSG_MAX_LEN)want = SENDMSG_MAX_LEN;
 	}
 	if(!want){
+		int64_t n;
+		if(SockIsNetlink((int)fd))n = SockNetlinkSend((int)fd, &dummy, 0, nl_groups, nl_pid);
+		else n = SockSendMsg((int)fd, &dummy, 0, ctl, ctllen, dst[0] ? dst : NULL, (int)(flags & MSG_DONTWAIT));
 		if(ctl)Pmm_Free((void*)VIRT_TO_PHYS((uintptr_t)ctl), 1);
-		return 0;
+		return (long)n;
 	}
 	int pages = (int)((want + PAGE_SIZE - 1) / PAGE_SIZE);
 	char *kbuf = (char*)Pmm_MallocVirt(pages);
@@ -4397,7 +4701,7 @@ static long sys_recvmsg(long fd, long msg, long flags, long a4, long a5, long a6
 	memset(&fname, 0, sizeof(fname));
 	int msgflags = 0;
 	int64_t n = SockRecvMsg((int)fd, kbuf, cap, ctl, ctlcap, &ctlout, fname.sun_path, (int)(flags & MSG_DONTWAIT), &msgflags);
-	if(n <= 0){
+	if(n < 0){
 		Pmm_Free((void*)VIRT_TO_PHYS((uintptr_t)kbuf), pages);
 		if(ctl)Pmm_Free((void*)VIRT_TO_PHYS((uintptr_t)ctl), 1);
 		return (long)n;

@@ -39,10 +39,12 @@ struct anon_obj {
     int                kind;
     int                refs;
     uint32_t           size;
+    uint32_t           ino;      //对象编号
     const anon_ops_t  *ops;
 };
 
 void *AnonAlloc(int kind, const anon_ops_t *ops, uint64_t size);//分配一个对象(清零)
+uint32_t AnonIno(void *obj);//取对象编号
 void AnonGet(void *obj);//引用计数+1
 void AnonPut(void *obj);//引用计数-1,归零时调用release并释放内存
 int AnonInstallFd(void *obj, int flags);//把对象挂到一个新fd上,返回fd
@@ -61,6 +63,8 @@ int AnonPidFdSignal(int fd, int sig);//通过pidfd给目标进程发信号
 long AnonPidFdPid(int fd);//取pidfd指向的进程号
 int AnonMemFd(int flags);//创建一个匿名内存文件,返回fd
 uint64_t AnonMemFdSize(void *obj);//取匿名内存文件大小
+int AnonMemFdSetSeals(void *obj, uint32_t seals);//设置memfd密封位
+uint32_t AnonMemFdGetSeals(void *obj);//取memfd密封位
 int64_t AnonSeek(void *obj, int64_t off, int whence);//匿名对象定位
 int64_t AnonTruncate(void *obj, uint64_t len);//匿名对象截断
 

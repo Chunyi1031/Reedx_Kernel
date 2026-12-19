@@ -147,6 +147,7 @@ static inotify_obj_t *ino_from_fd(int fd){
 
 //创建inotify实例
 int AnonInotifyInit(int flags){
+    if(flags & ~(0x800 | 0x80000))return -EINVAL;//IN_NONBLOCK / IN_CLOEXEC
     //分配
     inotify_obj_t *ino = (inotify_obj_t*)AnonAlloc(ANON_INOTIFY,&g_ino_ops,sizeof(*ino));
     if(!ino)return -ENOMEM;
@@ -154,7 +155,7 @@ int AnonInotifyInit(int flags){
     ino->next_wd = 1;
     ino->next = g_inotify_list;
     g_inotify_list = ino;
-    int fd = AnonInstallFd(ino,(flags & 1));//挂到fd
+    int fd = AnonInstallFd(ino, O_RDONLY | (flags & (0x800 | 0x80000)));//挂到fd
     return fd;
 }
 

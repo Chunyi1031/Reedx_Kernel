@@ -83,6 +83,7 @@ uint64_t printk_kmsg_last_seq(void);//当前最大日志序号
 int64_t printk_kmsg_read_from(uint64_t *seq, char *buf, int64_t buflen);//读*seq之后的一条记录并前移*seq
 int64_t printk_klog_read_all(char *buf, int64_t buflen);//按旧到新导出全部日志
 int64_t printk_klog_size(void);//日志缓冲区容量
+int64_t printk_klog_unread_size(void);//当前日志条目的文本总字节数
 int     printk_klog_count(void);//当前环形缓冲中的日志条数
 void    printk_klog_clear(void);//清空全部日志
 void print_to_console(int count);

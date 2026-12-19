@@ -16,6 +16,8 @@
 
 #define anon_pages(size) (((size) + PAGE_SIZE - 1) / PAGE_SIZE) //对象页数
 
+static uint32_t g_anon_ino = 0;//下一个对象编号
+
 //分配并清零一个匿名对象
 void *AnonAlloc(int kind, const anon_ops_t *ops, uint64_t size){
     //分配
@@ -27,8 +29,15 @@ void *AnonAlloc(int kind, const anon_ops_t *ops, uint64_t size){
     o->kind = kind;
     o->refs = 1;
     o->size = (uint32_t)size;
+    o->ino = ++g_anon_ino;
     o->ops = ops;
     return o;
+}
+
+//取对象编号
+uint32_t AnonIno(void *obj){
+    anon_obj_t *o = (anon_obj_t*)obj;
+    return o ? o->ino : 0;
 }
 
 //引用计数+1

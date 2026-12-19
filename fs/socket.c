@@ -306,7 +306,12 @@ static int64_t sk_read(anon_obj_t *o, char *buf, uint64_t len){
             PollWakeAll();
             return (int64_t)n;
         }
-        if(s->type == SOCK_DGRAM)return -EAGAIN;
+        if(s->type == SOCK_DGRAM){
+            if(s->nonblock)return -EAGAIN;
+            if(s->peer_eof && !s->peer)return 0;
+            if(PollWait(-1) == POLL_WAIT_INTR)return -EINTR;
+            continue;
+        }
         if(s->peer_eof || !s->peer)return 0;
         if(s->nonblock)return -EAGAIN;
         if(PollWait(-1) == POLL_WAIT_INTR)return -EINTR;
@@ -468,7 +473,7 @@ static ksocket_t *sk_alloc(int family, int type){
 //把socket对象装到新fd上
 static int sk_install(ksocket_t *s, int flags){
     if(!s)return -ENOMEM;
-    return AnonInstallFd(s, flags);
+    return AnonInstallFd(s, O_RDWR | flags);
 }
 
 //创建socket
@@ -807,7 +812,7 @@ int SockSetOpt(int fd, int level, int optname, const void *val, int len){
         else if(optname == 2 && grp > 0 && grp <= 32)s->nl_groups &= ~(1u << (grp - 1));//NETLINK_DROP_MEMBERSHIP
         return 0;
     }
-    if(level != SOL_SOCKET)return 0;
+    if(level != SOL_SOCKET)return -ENOPROTOOPT;
     switch(optname){
         case SO_PASSCRED:
             if(val && len >= 4)s->passcred = (*(const int*)val) != 0;
@@ -828,11 +833,11 @@ int SockGetOpt(int fd, int level, int optname, void *val, int *len){
     ksocket_t *s = (ksocket_t*)SockFromFd(fd);
     if(!s)return -ENOTSOCK;
     if(!val || !len)return -EFAULT;
-    if(level != SOL_SOCKET)return 0;
+    if(level != SOL_SOCKET)return -ENOPROTOOPT;
     switch(optname){
         case SO_TYPE:
             if(*len < 4)return -EINVAL;
-            *(int*)val = s->flags & 0xff;//报原始类型
+            *(int*)val = s->flags & 0xff;//报原始请求类型
             *len = 4;
             return 0;
         case SO_ERROR:

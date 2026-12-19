@@ -56,8 +56,10 @@ static short poll_pipe_ready(fs_file_t *f){
     int acc = f->flags & O_ACCMODE;
     int pr = pipeReady((struct pipe*)f->pipe);
     short rv = 0;
-    if((pr & 1) && acc != O_WRONLY)rv |= FSPOLL_IN;
+    if(((pr & 1) || (pr & 8)) && acc != O_WRONLY)rv |= FSPOLL_IN;
     if((pr & 2) && acc != O_RDONLY)rv |= FSPOLL_OUT;
+    if((pr & 4) && acc != O_RDONLY)rv |= FSPOLL_ERR;
+    if((pr & 8) && acc != O_WRONLY)rv |= FSPOLL_HUP;
     return rv;
 }
 

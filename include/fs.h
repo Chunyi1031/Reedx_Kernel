@@ -105,7 +105,9 @@ int FsChdir(const char *path);//切换工作目录
 int FsGetcwd(char *buf, int size);//取当前工作目录的绝对路径,返回字符串长度
 struct dentry *FsDirOfFd(int fd);//fd对应的目录dentry
 int FsOpen(const char *path, int flags, fs_file_t *out);//打开文件
+int FsOpenMode(const char *path, int flags, int mode, fs_file_t *out);//打开文件,新建时用mode
 int FsOpenAt(struct dentry *dir, const char *name, int flags, fs_file_t *out);//在目录dentry下打开
+int FsOpenAtMode(struct dentry *dir, const char *name, int flags, int mode, fs_file_t *out);//在目录dentry下打开,新建时用mode
 int FsOpenDentry(struct dentry *d, struct vfsmount *mnt, int flags, fs_file_t *out);//按目录项再打开一次
 int FsMkdir(const char *path, int mode);//创建目录
 int FsMkdirAt(struct dentry *dir, const char *name, int mode);//在目录dentry下创建目录

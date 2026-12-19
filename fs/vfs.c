@@ -353,7 +353,13 @@ static int path_create(const char *path, int isdir, uint16_t mode, struct dentry
     return r;
 }
 
+//打开文件/目录
 int FsOpen(const char *path, int flags, fs_file_t *out){
+    return FsOpenMode(path, flags, 0644, out);
+}
+
+//打开文件/目录,新建时使用mode
+int FsOpenMode(const char *path, int flags, int mode, fs_file_t *out){
     const struct path *root = lookup_root(path);
     if(!out || !root || !path)return -ENOENT;
     if((flags & O_TMPFILE) == O_TMPFILE)return -EOPNOTSUPP;
@@ -373,7 +379,7 @@ int FsOpen(const char *path, int flags, fs_file_t *out){
         }
     }
     if(r == -ENOENT && (flags & O_CREAT)){
-        r = path_create(path, 0, 0644, &p.dentry);
+        r = path_create(path, 0, (uint16_t)mode, &p.dentry);
         if(r == 0)created = true;
         if(r == -EEXIST){//别的任务抢先建好了
             if(flags & O_EXCL)goto done;
@@ -393,6 +399,11 @@ done:
 
 //在目录dentry下打开
 int FsOpenAt(struct dentry *dir, const char *name, int flags, fs_file_t *out){
+    return FsOpenAtMode(dir, name, flags, 0644, out);
+}
+
+//在目录dentry下打开,新建时使用mode
+int FsOpenAtMode(struct dentry *dir, const char *name, int flags, int mode, fs_file_t *out){
     if(!out || !dir || !name || !*name)return -EINVAL;
     if((flags & O_TMPFILE) == O_TMPFILE)return -EOPNOTSUPP;
     uint64_t lk;
@@ -406,11 +417,11 @@ int FsOpenAt(struct dentry *dir, const char *name, int flags, fs_file_t *out){
     }else{
         if(!(flags & O_CREAT)){ dput(d); r = -ENOENT; goto done; }
         dput(d);
-        r = dir_create(dir, name, 0, 0644, &d);
+        r = dir_create(dir, name, 0, (uint16_t)mode, &d);
         if(r == 0)created = true;
         if(r == -EEXIST || (r == 0 && (!d || !d->d_inode))){
             if(d){ d_drop(d); dput(d); d = NULL; }
-            r = dir_create(dir, name, 0, 0644, &d);
+            r = dir_create(dir, name, 0, (uint16_t)mode, &d);
             if(r == 0)created = true;
         }
         if(r || !d || !d->d_inode){

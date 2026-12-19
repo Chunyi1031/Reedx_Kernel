@@ -175,7 +175,6 @@ void exc_dispatch(exc_frame_t *f){
 #define PF_ERR_USER     (1ULL << 2)//用户态访问
 #define PF_ERR_RSVD     (1ULL << 3)//保留位被置位
 #define PF_ERR_EXEC     (1ULL << 4)//取指访问
-#define USER_MMAP_BASE  0x10000000ULL//mmap区下限
 
 //写时复制处理
 static int do_wp_page(mm_struct *mm, uintptr_t fault_addr){
