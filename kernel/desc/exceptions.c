@@ -20,6 +20,8 @@
 //用户态异常是否打印完整现场
 #define USER_EXC_VERBOSE 0
 
+volatile uint64_t pf_entry_cr2 = 0;
+
 /* 异常名称表，与 INT_GATE_* 宏对应 */
 static const char *const exception_names[] = {
 	[0]  = "#DE Divide Error",
@@ -251,6 +253,27 @@ static void user_fault_report(const char *what, exc_frame_t *f, uint64_t error_c
 		printk(PRINTK_ERR"%s [USER] PID=%d(%s) ErrorCode=%X RIP=%p\n",what, pid, comm, (int)error_code, (void*)rip);
 	}
 #if USER_EXC_VERBOSE
+	if(have_cr2 && current_task && current_task->mm){
+		mm_struct *mm = current_task->mm;
+		vm_area_t *cv = find_vma(mm, cr2);
+		uint64_t *fp = (uint64_t*)get_pte((uintptr_t)mm->pgd, cr2 & PAGE_MASK, 0, 0);
+		uint64_t *rp = (uint64_t*)get_pte((uintptr_t)mm->pgd, rip & PAGE_MASK, 0, 0);
+		uint64_t code = 0;
+		if(rp && ((*rp) & PTE_PRESENT)){
+			uint64_t pa = pte_get_paddr(*rp) + (rip & (PAGE_SIZE - 1));
+			memcpy(&code, (void*)PHYS_TO_VIRT(pa), sizeof(code));
+		}
+		printk("  diag R12=%p RBX=%p R13=%p RSI=%p RDX=%p brk=[%p,%p) mh=%p vma=[%p,%p) fl=%lx pte=%p\n",
+		       (void*)f->r12, (void*)f->rbx, (void*)f->r13, (void*)f->rsi, (void*)f->rdx,
+		       (void*)mm->start_brk, (void*)mm->brk, (void*)mm->mmap_hint,
+		       cv ? (void*)cv->vm_start : NULL, cv ? (void*)cv->vm_end : NULL,
+		       cv ? (unsigned long)cv->vm_flags : 0UL, fp ? (void*)(*fp) : NULL);
+		printk("  diag2 RAX=%p RCX=%p RDI=%p RSP=%p CR3=%p pgd=%p rip=%p code=%llx\n",
+		       (void*)f->rax, (void*)f->rcx, (void*)f->rdi, (void*)f->rsp,
+		       (void*)read_cr3(), (void*)mm->pgd, (void*)rip, (unsigned long long)code);
+		printk("  diag3 entrycr2=%p nowcr2=%p cs=%p ss=%p\n",
+		       (void*)pf_entry_cr2, (void*)read_cr2(), (void*)f->cs, (void*)f->ss);
+	}
 	{
 		vm_area_t *rv = (current_task && current_task->mm) ? find_vma(current_task->mm, rip) : NULL;
 		vm_area_t *cv = (have_cr2 && current_task && current_task->mm) ? find_vma(current_task->mm, cr2) : NULL;
@@ -458,7 +481,7 @@ void interrupt_GP(exc_frame_t *f){
 void setup_exceptions(void){
 	for (int i = 0; i < NUM_EXCEPTION_VECTORS; i++)set_trap_gate(i, exc_entries_start + i * 16);
 	set_trap_gate(INT_GATE_GP,int_13_handler);
-	set_trap_gate(INT_GATE_PF,int_14_handler);
+	set_intr_gate(INT_GATE_PF,int_14_handler);
     set_trap_gate_ist(INT_GATE_DF, exc_entries_start + INT_GATE_DF * 16, DF_IST);
     set_user_trap_gate(INT_GATE_BP, exc_entries_start + INT_GATE_BP * 16);
     set_user_trap_gate(INT_GATE_DB, exc_entries_start + INT_GATE_DB * 16);

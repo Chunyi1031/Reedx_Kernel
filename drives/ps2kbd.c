@@ -10,6 +10,7 @@
 #include <irq.h>
 #include <print.h>
 #include <poll.h>
+#include <signals.h>
 
 static char KeyboardRingBuffer[KEYBOARD_BUFFER_SIZE];//键盘缓冲区
 static int key_count = 0;//可读键总数
@@ -280,6 +281,7 @@ void Keyboard_IRQ(){
 char GetKey(){
 	char ch;
 	for(;;){
+		if(SignalPending())return 0;
 		uint64_t flags;
 		spin_lock_irqsave(&g_kbd_lock, flags);
 		if(key_count > 0){

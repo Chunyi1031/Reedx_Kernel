@@ -205,6 +205,8 @@ int_14_handler:
 	pushq %r14
 	pushq %r15
 	subq $8, %rsp
+	movq %cr2, %rax
+	movq %rax, pf_entry_cr2(%rip)
 	movq %rsp, %rdi
 	subq $8, %rsp
 	call interrupt_PF

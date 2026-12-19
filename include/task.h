@@ -107,8 +107,14 @@ typedef struct task_struct {
     struct path fs_root;            //根目录
     struct mnt_namespace *fs_mntns; //挂载命名空间
     char                cg_path[CG_PATH_MAX];//所属cgroup路径
-    fs_file_t           files[MAX_FD];//文件描述符表(0/1/2保留stdin/out/err)
+    fs_file_t          *files;//文件描述符表(同线程组共享)
 } task_struct;
+
+fs_file_t* FdTableAlloc(void);//分配一张空fd表
+fs_file_t* FdTableCopy(fs_file_t *src);//复制fd表并增加引用
+void FdTableGet(fs_file_t *files);//fd表引用+1
+void FdTablePut(fs_file_t *files);//fd表引用-1,归零则关闭全部fd并释放
+int FdTableUnshare(void);//当前任务fd表被共享时,复制成独立表
 
 void TaskFpuReset(task_struct *t);//把一份任务的FPU状态复位成"刚上电"的样子
 

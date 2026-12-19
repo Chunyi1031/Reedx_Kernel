@@ -211,19 +211,22 @@ static int dir_create(struct dentry *dir, const char *name, int isdir, uint16_t 
 static int dir_remove(struct dentry *dir, const char *name, int isdir){
     if(!dir || !dir->d_inode)return -ENOTDIR;
     struct inode *din = dir->d_inode;
-    //检查在父目录的写权限和搜索权限
-    int pr = InodePermission(din, MAY_WRITE | MAY_EXEC);
-    if(pr)return pr;
     struct dentry *d = dir_lookup(dir, name);
     if(!d)return -ENOMEM;
+    //目标不存在时先返回ENOENT,不检查父目录写权限
     if(!d->d_inode){
         d_drop(d);
         dput(d);
-        d = dir_lookup(dir, name);
-        if(!d)return -ENOMEM;
+        return -ENOENT;
+    }
+    //检查在父目录的写权限和搜索权限
+    int pr = InodePermission(din, MAY_WRITE | MAY_EXEC);
+    if(pr){
+        dput(d);
+        return pr;
     }
     //粘滞位目录，只有root、目录属主或文件属主能删
-    if((din->i_mode & S_ISVTX) && d->d_inode){
+    if(din->i_mode & S_ISVTX){
         const cred_t *c = CurrentCred();
         if(!CredIsRoot(c) && c->euid != din->i_uid && c->euid != d->d_inode->i_uid){
             dput(d);
@@ -231,8 +234,7 @@ static int dir_remove(struct dentry *dir, const char *name, int isdir){
         }
     }
     int r;
-    if(!d->d_inode)r = -ENOENT;
-    else if(isdir)r = (din->i_op && din->i_op->rmdir) ? din->i_op->rmdir(din, d) : -EISDIR;
+    if(isdir)r = (din->i_op && din->i_op->rmdir) ? din->i_op->rmdir(din, d) : -EISDIR;
     else if((d->d_inode->i_mode & S_IFMT) == S_IFDIR)r = -EISDIR;
     else r = (din->i_op && din->i_op->unlink) ? din->i_op->unlink(din, d) : -EROFS;
     dput(d);

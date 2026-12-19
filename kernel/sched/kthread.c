@@ -17,6 +17,11 @@ task_struct* CreateKernelThread(void (*entry)(void),uint64_t stack_size,const ch
     task_struct* task = (task_struct*)Pmm_MallocVirt(TASK_STRUCT_PAGES);
     if(!task)return NULL;
     memset(task,0,TASK_STRUCT_PAGES * 4096);
+    task->files = FdTableAlloc();
+    if(!task->files){
+        Pmm_Free((void*)VIRT_TO_PHYS((uintptr_t)task),TASK_STRUCT_PAGES);
+        return NULL;
+    }
     TaskFpuReset(task);
     //分配栈
     uint32_t stack_pages = ((stack_size + 4095) & ~4095) / 4096;

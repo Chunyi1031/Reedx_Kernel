@@ -11,6 +11,7 @@
 #include <vfs.h>
 #include <task.h>
 #include <signals.h>
+#include <inotify.h>
 #include <mm/kslab.h>
 #include <print.h>
 
@@ -102,7 +103,7 @@ static inline void l_del(struct list_node *n){
 //目录的children链用的是 dentry->d_fsnode 节点
 #define alias_dentry(node) ((struct dentry*)((uintptr_t)(node) - __builtin_offsetof(struct dentry, d_fsnode)))
 
-#define CG2_TASK_BATCH 256 //一次抽取的任务数上限
+#define CG2_TASK_BATCH 1024 //一次抽取的任务数上限
 
 typedef int (*dir_emit_t)(void *ctx, const char *name, int namelen,
                           uint64_t ino, int type, int64_t next_off);
@@ -123,6 +124,28 @@ static void cg2_set_task_path(task_struct *t, const char *path){
     if(l >= CG_PATH_MAX)l = CG_PATH_MAX - 1;
     memcpy(t->cg_path, path, (size_t)l);
     t->cg_path[l] = 0;
+}
+
+//通知指定cgroup路径及其各级祖先的cgroup.events发生变化
+void Cg2NotifyEvents(const char *cgpath){
+    if(!cgpath || !cgpath[0])return;
+    char rel[CG_PATH_MAX];
+    const char *p = cgpath;
+    while(*p == '/')p ++;
+    int off = 0;
+    while(*p && off < CG_PATH_MAX - 2){
+        const char *e = p;
+        while(*e && *e != '/')e ++;
+        int len = (int)(e - p);
+        if(off + len >= CG_PATH_MAX - 1)break;
+        memcpy(rel + off, p, (size_t)len);
+        off += len;
+        rel[off] = 0;
+        InotifyNotifyCgroupEvents(rel);
+        if(*e != '/')break;
+        rel[off ++] = '/';
+        p = e + 1;
+    }
 }
 
 //任务是否算本cgroup的活成员
@@ -431,7 +454,18 @@ static int64_t cg2_write(struct file *f, const char *buf, uint64_t len, uint64_t
             }else if(got)break;
         }
         if(!got)return -EINVAL;
-        cg2_set_task_path(TaskFind((pid_t)pid), ci->path);
+        task_struct *t = TaskFind((pid_t)pid);
+        char old[CG_PATH_MAX];
+        old[0] = 0;
+        if(t){
+            int ol = (int)strlen(t->cg_path);
+            if(ol >= CG_PATH_MAX)ol = CG_PATH_MAX - 1;
+            memcpy(old, t->cg_path, (size_t)ol);
+            old[ol] = 0;
+            cg2_set_task_path(t, ci->path);
+        }
+        if(old[0] && strcmp(old, ci->path) != 0)Cg2NotifyEvents(old);
+        if(t && strcmp(old, ci->path) != 0)Cg2NotifyEvents(ci->path);
     }else if(ci->fid == CG2_F_KILL){
         cg2_kill_all(ci->path);
     }

@@ -15,6 +15,7 @@
 #include <syscalls.h>
 #include <anon.h>
 #include <print.h>
+#include <signals.h>
 
 #define PROC_BUF_MAX 3072//单个伪文件内容上限
 
@@ -354,14 +355,31 @@ static int proc_gen_mounts(char *out, int cap){
 static int proc_gen_status(char *out, int cap, uint32_t pid){
     task_struct *t = TaskFind((pid_t)pid);
     if(!t)return -ESRCH;
+    (void)cap;
     char st = (t->state == TASK_RUNNING || t->state == TASK_READY) ? 'R'
             : (t->state == TASK_TERMINATED) ? 'Z' : 'S';
+    //统计同线程组任务数
+    static task_struct *tlist[1024];
+    int nt = TaskGetAll(tlist, 1024), threads = 0;
+    for(int i = 0;i < nt;i ++)if(tlist[i]->tgid == t->tgid)threads ++;
+    //统计默认忽略/捕获的信号
+    uint64_t ign = 0, cgt = 0;
+    k_sigaction_t *acts = (k_sigaction_t*)t->sigacts;
+    for(int s = 1;s < 64;s ++){
+        uint64_t h = SIG_DFL;
+        if(s != SIGKILL && s != SIGSTOP && acts)h = acts[s].handler;
+        if(h == SIG_IGN)ign |= 1ULL << (s - 1);
+        else if(h != SIG_DFL)cgt |= 1ULL << (s - 1);
+    }
     return sprintf(out,
-        "Name:\t%s\nPid:\t%d\nPPid:\t%d\nState:\t%c\n"
-        "Uid:\t%u\t%u\t%u\t%u\nGid:\t%u\t%u\t%u\t%u\n",
-        t->name, (int)t->pid, (int)t->parent, st,
+        "Name:\t%s\nTgid:\t%d\nPid:\t%d\nPPid:\t%d\nState:\t%c\nThreads:\t%d\n"
+        "Uid:\t%u\t%u\t%u\t%u\nGid:\t%u\t%u\t%u\t%u\n"
+        "SigPnd:\t%016lx\nShdPnd:\t%016lx\nSigBlk:\t%016lx\nSigIgn:\t%016lx\nSigCgt:\t%016lx\n",
+        t->name, (int)t->tgid, (int)t->pid, (int)t->parent, st, threads,
         (unsigned)t->cred.uid, (unsigned)t->cred.euid, (unsigned)t->cred.suid, (unsigned)t->cred.uid,
-        (unsigned)t->cred.gid, (unsigned)t->cred.egid, (unsigned)t->cred.sgid, (unsigned)t->cred.gid);
+        (unsigned)t->cred.gid, (unsigned)t->cred.egid, (unsigned)t->cred.sgid, (unsigned)t->cred.gid,
+        (unsigned long)(t->sigpending >> 1), (unsigned long)(t->sigpending >> 1),
+        (unsigned long)(t->sigmask >> 1), (unsigned long)ign, (unsigned long)cgt);
 }
 
 //命令行
@@ -704,7 +722,7 @@ static int proc_get_link(struct dentry *dentry, struct inode *inode, const char 
     if(ii->kind == PROC_K_FDLINK){
         task_struct *t = TaskFind((pid_t)ii->pid);
         if(!t)return -ESRCH;
-        if(ii->fd >= (uint32_t)MAX_FD || !t->files[ii->fd].used)return -ENOENT;
+        if(!t->files || ii->fd >= (uint32_t)MAX_FD || !t->files[ii->fd].used)return -ENOENT;
         fs_file_t *ff = &t->files[ii->fd];
         if(ff->dentry){
             struct path p;
@@ -783,13 +801,12 @@ static struct dentry *proc_lookup(struct inode *dir, struct dentry *dentry, unsi
     }else if(di->kind == PROC_K_FDDIR){
         task_struct *t = TaskFind((pid_t)di->pid);
         int fd = proc_parse_num(name, len);
-        if(t && fd >= 0 && fd < MAX_FD && t->files[fd].used)
-            return proc_add(dir, dentry, PROC_INO_FDLINK(di->pid, fd), PROC_K_FDLINK, di->pid, (uint32_t)fd);
+        if(t && t->files && fd >= 0 && fd < MAX_FD && t->files[fd].used)return proc_add(dir, dentry, PROC_INO_FDLINK(di->pid, fd), PROC_K_FDLINK, di->pid, (uint32_t)fd);
     //fdinfo目录下的描述符信息文件
     }else if(di->kind == PROC_K_FDINFODIR){
         task_struct *t = TaskFind((pid_t)di->pid);
         int fd = proc_parse_num(name, len);
-        if(t && fd >= 0 && fd < MAX_FD && t->files[fd].used)return proc_add(dir, dentry, PROC_INO_FDINFO(di->pid, fd), PROC_K_FDINFO, di->pid, (uint32_t)fd);
+        if(t && t->files && fd >= 0 && fd < MAX_FD && t->files[fd].used)return proc_add(dir, dentry, PROC_INO_FDINFO(di->pid, fd), PROC_K_FDINFO, di->pid, (uint32_t)fd);
     }
     d_add(dentry, NULL);//负缓存
     return NULL;
@@ -840,7 +857,7 @@ static int proc_iterate(struct file *f,void *ctx,int (*emit)(void *ctx,const cha
         emit(ctx, "boot_id", 7, PROC_INO_BOOTID, (int)S_IFREG, 0);
     }else if(ii->kind == PROC_K_FDDIR){
         task_struct *t = TaskFind((pid_t)ii->pid);
-        if(t){
+        if(t && t->files){
             for(int fd = 0;fd < MAX_FD;fd ++){
                 if(!t->files[fd].used)continue;
                 char name[12];
@@ -850,7 +867,7 @@ static int proc_iterate(struct file *f,void *ctx,int (*emit)(void *ctx,const cha
         }
     }else if(ii->kind == PROC_K_FDINFODIR){
         task_struct *t = TaskFind((pid_t)ii->pid);
-        if(t){
+        if(t && t->files){
             for(int fd = 0;fd < MAX_FD;fd ++){
                 if(!t->files[fd].used)continue;
                 char name[12];

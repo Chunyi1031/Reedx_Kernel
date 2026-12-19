@@ -202,6 +202,36 @@ int AnonInotifyRmWatch(int fd, int wd){
     return -EINVAL;
 }
 
+//监视路径是否指向指定cgroup的cgroup.events
+static _Bool inotify_cg_match(const char *wpath, const char *rel){
+    static const char suffix[] = "/cgroup.events";
+    int sl = (int)strlen(suffix);
+    int wl = (int)strlen(wpath);
+    if(wl <= sl || strcmp(wpath + wl - sl, suffix) != 0)return false;
+    int dl = wl - sl;
+    if(rel[0] == '/')rel ++;
+    int rl = (int)strlen(rel);
+    if(rl <= 0 || dl < rl + 1)return false;
+    if(wpath[dl - rl - 1] != '/')return false;
+    return strncmp(wpath + dl - rl, rel, (uint64_t)rl) == 0;
+}
+
+//通知cgroup相对路径对应的cgroup.events变化
+void InotifyNotifyCgroupEvents(const char *cgpath){
+    if(!cgpath || !cgpath[0] || !g_inotify_list)return;
+    _Bool woke = false;
+    for(inotify_obj_t *ino = g_inotify_list;ino;ino = ino->next){
+        for(int i = 0;i < INOTIFY_WATCH_MAX;i ++){
+            ino_watch_t *w = &ino->watches[i];
+            if(!w->used || !(w->mask & IN_MODIFY))continue;
+            if(!inotify_cg_match(w->path, cgpath))continue;
+            inotify_push(ino, w->wd, IN_MODIFY, 0, "");
+            woke = true;
+        }
+    }
+    if(woke)PollWakeAll();
+}
+
 //通知事件发生
 void InotifyNotify(const char *path, uint32_t mask){
     if(!path || !mask || !g_inotify_list)return;

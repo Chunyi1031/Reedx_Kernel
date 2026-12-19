@@ -49,6 +49,8 @@ static const struct {
     { "tty",     S_IFCHR | 0666, MKDEV(5, 0) },
     { "null",    S_IFCHR | 0666, MKDEV(1, 3) },
     { "zero",    S_IFCHR | 0666, MKDEV(1, 5) },
+    { "full",    S_IFCHR | 0666, MKDEV(1, 7) },
+    { "ptmx",    S_IFCHR | 0666, MKDEV(5, 2) },
     { "ttyS0",   S_IFCHR | 0600, MKDEV(4, 64) },
     { "kmsg",    S_IFCHR | 0600, MKDEV(1, 11) },
     { "random",  S_IFCHR | 0666, MKDEV(1, 8) },

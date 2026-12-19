@@ -959,6 +959,7 @@ static long tty_term_read(char *kbuf, long count){
     if(!(g_tty_term.lflag & TTY_ICANON)){
         while(1){
             char c = GetKey();
+            if(c == 0 && SignalPending())return -EINTR;//有信号待投递,中断读取
             //Ctrl+Z(VSUSP)/Ctrl+\(VQUIT): 投停止/退出信号
             if((g_tty_term.lflag & TTY_ISIG) && (c == (char)g_tty_term.cc[10] || c == (char)g_tty_term.cc[1])){
                 int sig = (c == (char)g_tty_term.cc[10]) ? SIGTSTP : SIGQUIT;
@@ -975,6 +976,7 @@ static long tty_term_read(char *kbuf, long count){
     if(ready > 0)return ready;
     for(;;){
         char c = GetKey();
+        if(c == 0 && SignalPending())return -EINTR;//有信号待投递,中断读取
         if(c == '\r' && (g_tty_term.iflag & 0x0100))c = '\n';
         if((uint8_t)c == 0x1B){
             char seq[24];

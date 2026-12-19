@@ -51,5 +51,6 @@ int AnonInotifyInit(int flags);//创建inotify实例
 int AnonInotifyAddWatch(int fd, const char *path, uint32_t mask);//添加/更新监视项
 int AnonInotifyRmWatch(int fd, int wd);//删除监视项
 void InotifyNotify(const char *path, uint32_t mask);//通知事件发生
+void InotifyNotifyCgroupEvents(const char *cgpath);//按cgroup相对路径通知cgroup.events变化
 
 #endif

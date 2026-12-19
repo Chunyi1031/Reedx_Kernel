@@ -101,24 +101,38 @@ void idle_thread(){
     SYSTEM_STOP();
 }
 
+//关中断并保存标志
+static inline uint64_t task_irq_save(void){
+    uint64_t f;
+    __asm__ volatile("pushfq\n\tpopq %0\n\tcli" : "=r"(f) :: "memory", "cc");
+    return f;
+}
+
+//恢复中断标志
+static inline void task_irq_restore(uint64_t f){
+    __asm__ volatile("pushq %0\n\tpopfq" :: "g"(f) : "memory", "cc");
+}
+
 //给root的所有子孙进程投递信号
 void TaskSignalDescendants(task_struct *root, int sig){
-	if(!root || sig <= 0)return;
-	struct list_node *pos;
-	list_for_each(pos, &task_list_head){
-		task_struct *t = container_of(pos, task_struct, list);
-		if(t == root)continue;
-		//沿父链检查t是否root的后代
-		pid_t p = t->parent;
-		int guard = 0;
-		while(p > 0 && guard++ < 64){
-			if(p == root->pid)break;
-			task_struct *pt = TaskFind(p);
-			if(!pt)break;
-			p = pt->parent;
-		}
-		if(p == root->pid)SignalSend(t, sig, SI_KERNEL, 0, 0);
-	}
+    if(!root || sig <= 0)return;
+    struct list_node *pos;
+    uint64_t f = task_irq_save();
+    list_for_each(pos, &task_list_head){
+        task_struct *t = container_of(pos, task_struct, list);
+        if(t == root)continue;
+        //沿父链检查t是否root的后代
+        pid_t p = t->parent;
+        int guard = 0;
+        while(p > 0 && guard++ < 64){
+            if(p == root->pid)break;
+            task_struct *pt = TaskFind(p);
+            if(!pt)break;
+            p = pt->parent;
+        }
+        if(p == root->pid)SignalSend(t, sig, SI_KERNEL, 0, 0);
+    }
+    task_irq_restore(f);
 }
 
 void TaskInit(){
@@ -129,6 +143,8 @@ void TaskInit(){
     kernel_task = (task_struct*)Pmm_MallocVirt(TASK_STRUCT_PAGES);
     if (!kernel_task) SYSTEM_STOP();
     memset(kernel_task, 0, TASK_STRUCT_PAGES * 4096);
+    kernel_task->files = FdTableAlloc();
+    if (!kernel_task->files) SYSTEM_STOP();
     TaskFpuReset(kernel_task);
     kernel_task->pid = 0;
     kernel_task->tgid = 0;
@@ -149,66 +165,151 @@ void TaskInit(){
     }
 }
 
+#define FD_TABLE_PAGES ((int)((sizeof(fd_table_t) + PAGE_SIZE - 1) / PAGE_SIZE))//fd表占用页数
+
+//从files指针取回fd表头
+static fd_table_t *fd_table_of(fs_file_t *files){
+    if(!files)return NULL;
+    return (fd_table_t*)((char*)files - (size_t)&((fd_table_t*)0)->fd);
+}
+
+//分配一张空fd表
+fs_file_t* FdTableAlloc(void){
+    fd_table_t *t = (fd_table_t*)Pmm_MallocVirt(FD_TABLE_PAGES);
+    if(!t)return NULL;
+    memset(t, 0, (uint64_t)FD_TABLE_PAGES * PAGE_SIZE);
+    t->refs = 1;
+    return t->fd;
+}
+
+//fd表引用+1
+void FdTableGet(fs_file_t *files){
+    fd_table_t *t = fd_table_of(files);
+    if(t)t->refs ++;
+}
+
+//复制fd表并增加每条目的引用
+fs_file_t* FdTableCopy(fs_file_t *src){
+    fs_file_t *dst = FdTableAlloc();
+    if(!dst)return NULL;
+    if(!src)return dst;
+    for(int i = 0;i < MAX_FD;i ++){
+        dst[i] = src[i];
+        FileGet(dst[i].f);
+        if(dst[i].used && dst[i].pipe)pipeForkRef((struct pipe*)dst[i].pipe, (dst[i].flags & O_ACCMODE) == O_WRONLY);
+        if(dst[i].used && dst[i].anon)AnonGet(dst[i].anon);
+    }
+    return dst;
+}
+
+//fd表引用-1,归零时关闭全部fd并释放
+void FdTablePut(fs_file_t *files){
+    fd_table_t *t = fd_table_of(files);
+    if(!t)return;
+    if(-- t->refs > 0)return;
+    for(int i = 0;i < MAX_FD;i ++){
+        if(!t->fd[i].used)continue;
+        if(t->fd[i].anon)AnonPut(t->fd[i].anon);
+        else if(t->fd[i].pipe)pipeCloseEnd((struct pipe*)t->fd[i].pipe, (t->fd[i].flags & O_ACCMODE) == O_WRONLY);
+        else FsClose(&t->fd[i]);
+        memset(&t->fd[i], 0, sizeof(fs_file_t));
+    }
+    Pmm_Free((void*)VIRT_TO_PHYS((uintptr_t)t), FD_TABLE_PAGES);
+}
+
+//当前任务fd表被共享时复制成独立表
+int FdTableUnshare(void){
+    if(!current_task || !current_task->files)return 0;
+    fd_table_t *t = fd_table_of(current_task->files);
+    if(!t || t->refs <= 1)return 0;
+    fs_file_t *nf = FdTableCopy(current_task->files);
+    if(!nf)return -ENOMEM;
+    FdTablePut(current_task->files);
+    current_task->files = nf;
+    return 0;
+}
+
 void TaskListAdd(task_struct* t){
     if (!t) return;
+    uint64_t f = task_irq_save();
     if (list_has_node(&t->list))list_del(&t->list);//如果已经在链表中，先移除
     list_add_tail(&t->list, &task_list_head);//尾插，保证公平
     t->state = TASK_READY;
+    task_irq_restore(f);
 }
 
 void TaskListRemove(task_struct* t){
     if (!t) return;
+    uint64_t f = task_irq_save();
     if (list_has_node(&t->list))list_del(&t->list);
+    task_irq_restore(f);
 }
 
 task_struct* TaskFind(pid_t pid){
     if (pid <= 0) return NULL;
+    uint64_t f = task_irq_save();
     struct list_node *pos;
-    task_struct *task;
+    task_struct *task, *ret = NULL;
     list_for_each(pos, &task_list_head) {
         task = container_of(pos, task_struct, list);
-        if (task->pid == pid) return task;
+        if (task->pid == pid){
+            ret = task;
+            goto out;
+        }
     }
-    if (current_task && current_task->pid == pid) return current_task;
-    if (kernel_task && kernel_task->pid == pid) return kernel_task;
-    return NULL;
+    if (current_task && current_task->pid == pid) ret = current_task;
+    else if (kernel_task && kernel_task->pid == pid) ret = kernel_task;
+out:
+    task_irq_restore(f);
+    return ret;
 }
 
 void TaskForEach(int (*cb)(task_struct *t, void *ctx), void *ctx){
     if(!cb)return;
     struct list_node *pos;
+    uint64_t f = task_irq_save();
     list_for_each(pos, &task_list_head) {
         task_struct *task = container_of(pos, task_struct, list);
-        if(cb(task, ctx))return;
+        if(cb(task, ctx)){ task_irq_restore(f); return; }
     }
+    task_irq_restore(f);
 }
 
 //查找指定父进程的指定子进程
 task_struct* TaskFindChild(pid_t parent_pid, pid_t child_pid){
     if(parent_pid <= 0 || child_pid <= 0)return NULL;
+    uint64_t f = task_irq_save();
     struct list_node *pos;
-    task_struct *task;
+    task_struct *task, *ret = NULL;
     list_for_each(pos, &task_list_head) {
         task = container_of(pos, task_struct, list);
-        if(task->parent == parent_pid && task->pid == child_pid)return task;
+        if(task->parent == parent_pid && task->pid == child_pid){
+            ret = task;
+            goto out;
+        }
     }
-    if(current_task && current_task->parent == parent_pid && current_task->pid == child_pid)return current_task;
-    return NULL;
+    if(current_task && current_task->parent == parent_pid && current_task->pid == child_pid)ret = current_task;
+out:
+    task_irq_restore(f);
+    return ret;
 }
 
 //查找指定父进程的僵尸子进程
 static task_struct* find_zombie_child(pid_t parent_pid, pid_t child_pid){
     if(parent_pid <= 0)return NULL;
+    uint64_t f = task_irq_save();
     struct list_node *pos;
-    task_struct *task;
+    task_struct *task, *ret = NULL;
     list_for_each(pos, &task_list_head) {
         task = container_of(pos, task_struct, list);
         if(task->parent != parent_pid)continue;
         if(task->state != TASK_TERMINATED)continue;
         if(child_pid > 0 && task->pid != child_pid)continue;
-        return task;
+        ret = task;
+        break;
     }
-    return NULL;
+    task_irq_restore(f);
+    return ret;
 }
 
 task_struct* TaskFindZombie(pid_t parent_pid, pid_t child_pid){
@@ -218,13 +319,19 @@ task_struct* TaskFindZombie(pid_t parent_pid, pid_t child_pid){
 //父进程是否还有子任务
 int TaskHasChild(pid_t parent_pid){
     if(parent_pid <= 0)return 0;
+    uint64_t f = task_irq_save();
     struct list_node *pos;
     task_struct *task;
+    int ret = 0;
     list_for_each(pos, &task_list_head) {
         task = container_of(pos, task_struct, list);
-        if(task->parent == parent_pid)return 1;
+        if(task->parent == parent_pid){
+            ret = 1;
+            break;
+        }
     }
-    return 0;
+    task_irq_restore(f);
+    return ret;
 }
 
 
@@ -265,8 +372,9 @@ int TaskGetAll(task_struct **buf, int max){
     task_struct *task;
     int count = 0;
     if (!buf || max <= 0) return 0;
+    uint64_t f = task_irq_save();
     list_for_each(pos, &task_list_head) {
-        if (count >= max) return count;
+        if (count >= max) break;
         task = container_of(pos, task_struct, list);
         buf[count++] = task;
     }
@@ -284,18 +392,20 @@ int TaskGetAll(task_struct **buf, int max){
         }
         if (!found && count < max) buf[count++] = kernel_task;
     }
+    task_irq_restore(f);
     return count;
 }
 
 void TaskExit(){
     current_task->state = TASK_TERMINATED;//标记为僵尸
-    //僵尸重新挂回任务链表
+    //僵尸重新挂回任务链表,同时发出cgroup成员变化通知
     {
         uint64_t rf;
         __asm__ volatile("pushfq\n\tpopq %0" : "=r"(rf) :: "memory");
         cli();
         if(list_has_node(&current_task->list))list_del(&current_task->list);
         list_add_tail(&current_task->list, &task_list_head);
+        Cg2NotifyEvents(current_task->cg_path);
         if(rf & 0x200)sti();
     }
     //先回收自己的僵尸子进程
@@ -343,12 +453,9 @@ void TaskKill(task_struct* t){
     cli();
     TaskListRemove(t);//从就绪队列移除
     if(list_has_node(&t->wait_node))list_del(&t->wait_node);
-    for(int i = 0; i < MAX_FD; i++){
-        if(!t->files[i].used)continue;
-        if(t->files[i].anon)AnonPut(t->files[i].anon);
-        else if(t->files[i].pipe)pipeCloseEnd((struct pipe*)t->files[i].pipe, (t->files[i].flags & O_ACCMODE) == O_WRONLY);
-        else FsClose(&t->files[i]);
-        memset(&t->files[i], 0, sizeof(fs_file_t));
+    if(t->files){
+        FdTablePut(t->files);//最后一个引用时关闭全部fd
+        t->files = NULL;
     }
     if(t->kernel_stack)Pmm_Free((void*)VIRT_TO_PHYS((uintptr_t)t->kernel_stack),t->stack_size / 4096);
     if(t->mm){ mmput(t->mm); t->mm = NULL; }//释放用户地址空间
@@ -379,19 +486,24 @@ static DEFINE_WAIT_QUEUE(timeout_wq);//超时等待队列
 //将当前任务挂到等待队列并主动让出CPU
 void sleep_on(wait_queue_head_t *wq){
     if(!wq || !current_task)return;
+    uint64_t f = task_irq_save();
     list_add_tail(&current_task->wait_node, wq);
     current_task->state = TASK_BLOCKED;
+    task_irq_restore(f);
     schedule();
 }
 
 //从等待队列中唤醒一个任务
 static void wake_up_one(wait_queue_head_t *wq){
     task_struct *task;
-    if(!wq || list_empty(wq))return;
+    if(!wq)return;
+    uint64_t f = task_irq_save();
+    if(list_empty(wq)){ task_irq_restore(f); return; }
     task = container_of(wq->next, task_struct, wait_node);
     list_del(&task->wait_node);
     task->wake_up_ticks = 0;
     if(task->state == TASK_BLOCKED)TaskListAdd(task);
+    task_irq_restore(f);
 }
 
 //唤醒等待队列上的一个任务
@@ -401,15 +513,20 @@ void wake_up(wait_queue_head_t *wq){
 
 //唤醒等待队列上的全部任务
 void wake_up_all(wait_queue_head_t *wq){
+    if(!wq)return;
+    uint64_t f = task_irq_save();
     while(!list_empty(wq))wake_up_one(wq);
+    task_irq_restore(f);
 }
 
 //将阻塞中的任务从等待队列摘下并置就绪
 void TaskWake(task_struct *t){
     if(!t)return;
+    uint64_t f = task_irq_save();
     if(list_has_node(&t->wait_node))list_del(&t->wait_node);
     t->wake_up_ticks = 0;
     if(t->state == TASK_BLOCKED)TaskListAdd(t);
+    task_irq_restore(f);
 }
 
 //睡眠指定毫秒(精度受限于OS_TICK_HZ=100,即10ms粒度)

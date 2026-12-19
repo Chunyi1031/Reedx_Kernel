@@ -98,6 +98,13 @@ typedef struct fs_file{
     _Bool            tty_mark;//控制台fd是否已查询终端
 } fs_file_t;
 
+//文件描述符表
+typedef struct fd_table{
+    int       refs;//引用该表的任务数
+    int       pad; //对齐
+    fs_file_t fd[MAX_FD];//表项
+} fd_table_t;
+
 void FsInit(struct disk_info *disk);//初始化文件系统
 
 //路径/目录项接口
@@ -214,4 +221,5 @@ struct dentry *SysFsFillSuper(struct super_block *sb);
 uint32_t Cg2InodeSize(void);
 const struct super_operations *Cg2SuperOps(void);
 struct dentry *Cg2FillSuper(struct super_block *sb);
+void Cg2NotifyEvents(const char *cgpath);//通知cgroup.events有变化
 #endif

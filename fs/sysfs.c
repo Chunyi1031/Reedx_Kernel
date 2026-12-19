@@ -34,6 +34,9 @@ enum {
     SYS_K_DEVBLOCKDIR,// /sys/devices/block
     SYS_K_CLASSDIR, // /sys/class
     SYS_K_CLASSBLOCK,// /sys/class/block
+    SYS_K_CLASSTTYDIR, // /sys/class/tty
+    SYS_K_CLASSTTY0DIR,// /sys/class/tty/tty0
+    SYS_K_TTY0ACTIVE,  // /sys/class/tty/tty0/active
     SYS_K_FSDIR,    // /sys/fs
     SYS_K_CGROUPDIR, // /sys/fs/cgroup
     SYS_K_SYSDEVDIR,   // /sys/dev
@@ -69,6 +72,9 @@ typedef struct sysfs_inode_info {
 #define SYSFS_INO_SYSDEVDIR    13ULL
 #define SYSFS_INO_SYSDEVBLOCK  14ULL
 #define SYSFS_INO_SYSDEVCHAR   15ULL
+#define SYSFS_INO_CLASSTTY     16ULL
+#define SYSFS_INO_CLASSTTY0    17ULL
+#define SYSFS_INO_TTY0ACTIVE   18ULL
 #define SYSFS_INO_BDEV(i)     ((uint64_t)(100 + (uint64_t)(i) * 4))
 #define SYSFS_INO_BDEV_F(i,k) ((uint64_t)(100 + (uint64_t)(i) * 4 + 1 + (k)))
 #define SYSFS_INO_SYSDEVB(i)     ((uint64_t)(200 + (uint64_t)(i) * 4))
@@ -169,6 +175,8 @@ static struct inode *sysfs_iget(struct super_block *sb, uint64_t ino, uint32_t k
         case SYS_K_DEVBLOCKDIR:
         case SYS_K_CLASSDIR:
         case SYS_K_CLASSBLOCK:
+        case SYS_K_CLASSTTYDIR:
+        case SYS_K_CLASSTTY0DIR:
         case SYS_K_FSDIR:
         case SYS_K_CGROUPDIR:
         case SYS_K_SYSDEVDIR:
@@ -287,6 +295,14 @@ static struct dentry *sysfs_lookup(struct inode *dir, struct dentry *dentry, uns
     }else if(ii->kind == SYS_K_CLASSDIR){
         if((len == 5) && (memcmp(name, "block", 5) == 0))
             return sysfs_add(dir, dentry, SYSFS_INO_CLASSBLOCK, SYS_K_CLASSBLOCK, 0);
+        if((len == 3) && (memcmp(name, "tty", 3) == 0))
+            return sysfs_add(dir, dentry, SYSFS_INO_CLASSTTY, SYS_K_CLASSTTYDIR, 0);
+    }else if(ii->kind == SYS_K_CLASSTTYDIR){
+        if((len == 4) && (memcmp(name, "tty0", 4) == 0))
+            return sysfs_add(dir, dentry, SYSFS_INO_CLASSTTY0, SYS_K_CLASSTTY0DIR, 0);
+    }else if(ii->kind == SYS_K_CLASSTTY0DIR){
+        if((len == 6) && (memcmp(name, "active", 6) == 0))
+            return sysfs_add(dir, dentry, SYSFS_INO_TTY0ACTIVE, SYS_K_TTY0ACTIVE, 0);
     }
     d_add(dentry, NULL);
     return NULL;
@@ -366,6 +382,13 @@ static int sysfs_iterate(struct file *f, void *ctx,int (*emit)(void *ctx, const 
             return 0;
         case SYS_K_CLASSDIR:
             emit(ctx, "block", 5, SYSFS_INO_CLASSBLOCK, (int)S_IFDIR, 0);
+            emit(ctx, "tty",   3, SYSFS_INO_CLASSTTY,   (int)S_IFDIR, 1);
+            return 0;
+        case SYS_K_CLASSTTYDIR:
+            emit(ctx, "tty0", 4, SYSFS_INO_CLASSTTY0, (int)S_IFDIR, 0);
+            return 0;
+        case SYS_K_CLASSTTY0DIR:
+            emit(ctx, "active", 6, SYSFS_INO_TTY0ACTIVE, (int)S_IFREG, 0);
             return 0;
         case SYS_K_FSDIR:
             emit(ctx, "cgroup", 6, SYSFS_INO_CGROUPDIR, (int)S_IFDIR, 0);
@@ -384,6 +407,8 @@ static int sysfs_gen(char *out, int cap, const sysfs_inode_info_t *ii){
             return sprintf(out, "%s\n", system_utsname.release);
         case SYS_K_VERSION:
             return sprintf(out, "%s %s\n", system_utsname.version, system_utsname.machine);
+        case SYS_K_TTY0ACTIVE:
+            return sprintf(out, "tty1\n");
         case SYS_K_SIZE: {
             struct bdev *b = sysfs_bdev(ii->idx);
             if(!b)return -ENODEV;

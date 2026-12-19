@@ -21,6 +21,7 @@
 #define CLONE_SETTLS 0x00080000
 #define CLONE_VFORK  0x00004000
 #define CLONE_PIDFD  0x00001000
+#define CLONE_FILES           0x00000400
 #define CLONE_VM              0x00000100
 #define CLONE_THREAD          0x00010000
 #define CLONE_PARENT_SETTID   0x00100000
@@ -57,6 +58,18 @@ pid_t do_fork_ex(uint64_t flags, uintptr_t child_stack, uintptr_t ptid, uintptr_
 		return -1;
 	}
 	memset(child, 0, TASK_STRUCT_PAGES * 4096);
+	if(flags & CLONE_FILES){
+		child->files = parent->files;
+		FdTableGet(child->files);
+	}else{
+		child->files = FdTableCopy(parent->files);
+		if(!child->files){
+			Pmm_Free((void*)VIRT_TO_PHYS((uintptr_t)child), TASK_STRUCT_PAGES);
+			Pmm_Free((void*)VIRT_TO_PHYS((uintptr_t)stack), TASK_KERNEL_STACK_PAGES);
+			if (share_vm) mmput(child_mm); else vmm_destroy_address_space(child_mm);
+			return -1;
+		}
+	}
 	TaskFpuReset(child);
 	memset(stack, 0, TASK_KERNEL_STACK_PAGES * 4096);
 	cli();
@@ -130,13 +143,6 @@ pid_t do_fork_ex(uint64_t flags, uintptr_t child_stack, uintptr_t ptid, uintptr_
 	child->fs_mntns = parent->fs_mntns;
 	if(child->fs_mntns)MntNsGet(child->fs_mntns);
 	memcpy(child->cg_path, parent->cg_path, sizeof(child->cg_path));//继承父进程的cgroup归属
-	//继承父进程文件描述符表
-	for (int i = 0; i < MAX_FD; i++) {
-		child->files[i] = parent->files[i];
-		FileGet(child->files[i].f);//共享同一个打开文件描述
-		if (child->files[i].used && child->files[i].pipe) pipeForkRef((struct pipe*)child->files[i].pipe, (child->files[i].flags & O_ACCMODE) == O_WRONLY);
-		if (child->files[i].used && child->files[i].anon) AnonGet(child->files[i].anon);//共享同一个匿名对象
-	}
 	SignalForkCopy(child, parent);//复制信号动作表
 	//写回子进程tid
 	if((flags & CLONE_PARENT_SETTID) && ptid){

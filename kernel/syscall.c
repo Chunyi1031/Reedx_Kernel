@@ -277,6 +277,7 @@ static long sys_read(long fd, long buf, long count, long a4, long a5, long a6){
 		char kbuf[KEYBOARD_BUFFER_SIZE];
 		long total = 0;
 		char k0 = GetKey();//阻塞等待至少一个按键
+		if(k0 == 0 && SignalPending())return -EINTR;//有信号待投递,中断读取
 		if(k0 == '\r' && (g_tty_term.iflag & 0x0100))k0 = '\n';
 		kbuf[total++] = k0;
 		//一次读完缓冲区中已就绪的多个按键
@@ -2894,10 +2895,10 @@ static long sys_kill(long pid, long sig, long c, long a4, long a5, long a6){
 static long sys_tgkill(long tgid, long tid, long sig, long a4, long a5, long a6){
 	(void)a4; (void)a5; (void)a6;
 	if(tgid <= 0 || tid <= 0)return -EINVAL;
-	if(tgid != tid)return -EINVAL;
 	if(sig < 0 || sig > 64)return -EINVAL;
 	task_struct *t = TaskFind((pid_t)tid);
 	if(!t)return -ESRCH;
+	if(t->tgid != (pid_t)tgid)return -ESRCH;
 	if(sig == 0)return 0;
 	SignalSend(t, (int)sig, SI_TKILL, current_task ? current_task->pid : 0, 0);
 	return 0;
@@ -3138,7 +3139,10 @@ void UserTaskExit(long status){
 			FutexWakeAddr((uintptr_t)current_task->clear_child_tid, 0x7FFFFFFF);//唤醒pthread_join
 		}
 		TTY_TermRestoreOnExit(current_task->pid);//改过终端模式就把它恢复回来
-		for(int i = 0; i < MAX_FD; i++)fd_close_one(i);//关闭所有打开的文件描述符
+		if(current_task->files){
+			FdTablePut(current_task->files);//共享表只减引用
+			current_task->files = NULL;
+		}
 		current_task->exit_code = (int)status;//保存退出码
 		TaskExit();//退出任务
 	}
@@ -3659,13 +3663,13 @@ static long sys_mincore(long addr, long len, long vec, long a4, long a5, long a6
 static long sys_unshare(long flags, long a2, long a3, long a4, long a5, long a6){
 	(void)a2; (void)a3; (void)a4; (void)a5; (void)a6;
 	if(!current_task)return -EPERM;
-	const long known = 0x7E000000L | 0x20000L | 0x02000000L | 0x04000000L | 0x00020000L;
+	const long known = 0x7E000000L | 0x20000L | 0x02000000L | 0x04000000L | 0x00020000L | 0x400L;
 	if(flags & ~known)return -EINVAL;
-	if(flags & 0x00020000L){
-		struct mnt_namespace *ns = MntNsAlloc();
-		if(!ns)return -ENOMEM;
-		if(current_task->fs_mntns)MntNsPut(current_task->fs_mntns);
-		current_task->fs_mntns = ns;
+	if(flags & 0x00020000L)return -ENOSYS;
+	//CLONE_FILES
+	if(flags & 0x400L){
+		int r = FdTableUnshare();
+		if(r)return r;
 	}
 	return 0;
 }
@@ -3841,6 +3845,11 @@ static long sys_mmap(long addr, long length, long prot, long flags, long fd, lon
 		}
 		vma->vm_file  = vf;
 		vma->vm_pgoff = (uint64_t)offset / PAGE_SIZE;
+		return (long)vaddr;
+	}
+	//私有匿名映射只建VMA,物理页缺页时分配
+	if(!ff && !(vm_flags & VM_SHARED)){
+		if(vmm_mmap_vma(current_task->mm, vaddr, (uint64_t)length, vm_flags))return -ENOMEM;
 		return (long)vaddr;
 	}
 	if(vmm_mmap(current_task->mm, vaddr, (uint64_t)length, vm_flags)) return -ENOMEM;

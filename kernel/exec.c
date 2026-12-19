@@ -243,6 +243,7 @@ static void exec_set_cmdline(task_struct *t, char *const argv[], int argc){
 //加载并执行新程序
 int do_execve(const char *path, char *const argv[], char *const envp[]){
     if(!current_task || !current_task->mm) return -1;
+    if(FdTableUnshare()) return -ENOMEM;//exec前分离共享的fd表
     //打开ELF文件
     fs_file_t f;
     if(FsOpen(path, O_RDONLY, &f) != 0) return -ENOENT;
