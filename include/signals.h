@@ -66,6 +66,7 @@ void SignalForkCopy(struct task_struct *child, struct task_struct *parent);//for
 void SignalExecReset(struct task_struct *t);//exec后处理函数复位为默认
 void SignalFree(struct task_struct *t);//任务销毁释放动作表
 void SignalSend(struct task_struct *t, int sig, int code, pid_t sender, int status);//发送信号
+int  SignalIgnored(struct task_struct *t, int sig);//信号是否被设为SIG_IGN
 struct task_struct *JobFindStopped(pid_t ppid, pid_t pid);//处于停止且尚未上报的子进程
 void JobStopWait(void);//当前任务被停止时阻塞,收到SIGCONT后返回
 int  SignalPending(void);//当前任务是否有可投递信号(供阻塞循环返回-EINTR)

@@ -75,6 +75,12 @@ static k_sigaction_t *sig_action(task_struct *t, int sig){
 	return &((k_sigaction_t*)t->sigacts)[sig];
 }
 
+//信号处置是否为SIG_IGN
+int SignalIgnored(task_struct *t, int sig){
+	k_sigaction_t *a = sig_action(t, sig);
+	return a && a->handler == SIG_IGN;
+}
+
 //该信号当前是否可投递
 static int sig_deliverable(task_struct *t, int sig){
 	uint64_t h = SIG_DFL;
@@ -125,6 +131,20 @@ void SignalSend(task_struct *t, int sig, int code, pid_t sender, int status){
 	}
 	//作业控制停止信号
 	if(sig == SIGSTOP || sig == SIGTSTP || sig == SIGTTIN || sig == SIGTTOU){
+		if(sig != SIGSTOP){
+			k_sigaction_t *a = sig_action(t, sig);
+			uint64_t h = a ? a->handler : SIG_DFL;
+			if(h == SIG_IGN)return;//忽略该停止信号
+			if(h != SIG_DFL){
+				t->sigpending |= 1ULL << sig;
+				t->sig_last_code = code;
+				t->sig_last_pid = sender;
+				t->sig_last_status = status;
+				if(t->state == TASK_BLOCKED)TaskWake(t);
+				PollWakeAll();
+				return;
+			}
+		}
 		t->job_stopped = 1;
 		t->job_stop_sig = sig;
 		t->job_reported = 0;

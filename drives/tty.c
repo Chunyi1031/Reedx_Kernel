@@ -957,16 +957,19 @@ static long tty_term_read(char *kbuf, long count){
     }
     //非规范模式: 单键直返
     if(!(g_tty_term.lflag & TTY_ICANON)){
-        char c = GetKey();
-        //Ctrl+Z(VSUSP)/Ctrl+\(VQUIT): 投停止/退出信号
-        if((g_tty_term.lflag & TTY_ISIG) && (c == (char)g_tty_term.cc[10] || c == (char)g_tty_term.cc[1])){
-            int sig = (c == (char)g_tty_term.cc[10]) ? SIGTSTP : SIGQUIT;
-            if(current_task)SignalSend(current_task, sig, SI_KERNEL, 0, 0);
-            return -EINTR;
+        while(1){
+            char c = GetKey();
+            //Ctrl+Z(VSUSP)/Ctrl+\(VQUIT): 投停止/退出信号
+            if((g_tty_term.lflag & TTY_ISIG) && (c == (char)g_tty_term.cc[10] || c == (char)g_tty_term.cc[1])){
+                int sig = (c == (char)g_tty_term.cc[10]) ? SIGTSTP : SIGQUIT;
+                if(current_task && SignalIgnored(current_task, sig))continue;//被忽略,丢弃该键继续读
+                if(current_task)SignalSend(current_task, sig, SI_KERNEL, 0, 0);
+                return -EINTR;
+            }
+            tty_echo_char(c);
+            kbuf[0] = c;
+            return 1;
         }
-        tty_echo_char(c);
-        kbuf[0] = c;
-        return 1;
     }
     int ready = tty_line_take(kbuf, ccount);
     if(ready > 0)return ready;
@@ -1031,6 +1034,7 @@ static long tty_term_read(char *kbuf, long count){
         //Ctrl+Z(VSUSP)/Ctrl+\(VQUIT): 投停止/退出信号
         if((g_tty_term.lflag & TTY_ISIG) && (c == (char)g_tty_term.cc[10] || c == (char)g_tty_term.cc[1])){
             int sig = (c == (char)g_tty_term.cc[10]) ? SIGTSTP : SIGQUIT;
+            if(current_task && SignalIgnored(current_task, sig))continue;//被忽略,丢弃该键继续读
             if(g_tty_term.lflag & TTY_ECHO)tty_echo(sig == SIGTSTP ? "^Z" : "^\\", 2);
             g_line_len = 0;
             if(current_task)SignalSend(current_task, sig, SI_KERNEL, 0, 0);
