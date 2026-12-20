@@ -108,6 +108,11 @@ typedef struct task_struct {
     struct mnt_namespace *fs_mntns; //挂载命名空间
     char                cg_path[CG_PATH_MAX];//所属cgroup路径
     fs_file_t          *files;//文件描述符表(同线程组共享)
+    uint64_t            utime_us;//用户态CPU时间(微秒)
+    uint64_t            stime_us;//内核态CPU时间(微秒)
+    uint64_t            cutime_us;//已回收子进程用户态CPU时间(微秒)
+    uint64_t            cstime_us;//已回收子进程内核态CPU时间(微秒)
+    uint8_t             acct_mode;//当前CPU计时模式:1用户态,0内核态
 } task_struct;
 
 fs_file_t* FdTableAlloc(void);//分配一张空fd表
@@ -117,6 +122,8 @@ void FdTablePut(fs_file_t *files);//fd表引用-1,归零则关闭全部fd并释�
 int FdTableUnshare(void);//当前任务fd表被共享时,复制成独立表
 
 void TaskFpuReset(task_struct *t);//把一份任务的FPU状态复位成"刚上电"的样子
+void TaskAcctTime(int user);//把距上次记账的CPU时间记到当前任务
+void TaskAcctReset(void);//重置CPU计时起点
 
 #define TASK_STRUCT_PAGES 4 //task_struct占用的页数
 #define TASK_KERNEL_STACK_PAGES 4 //用户任务内核栈页数

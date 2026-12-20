@@ -129,6 +129,15 @@ uint64_t copy_to_user(void *to, const void *from, uint64_t n){
     return 0;
 }
 
+//填Linux x86_64 struct rusage
+static void fill_rusage(long *ru, uint64_t ut_us, uint64_t st_us){
+    memset(ru, 0, 18 * sizeof(long));
+    ru[0] = (long)(ut_us / 1000000ULL);
+    ru[1] = (long)(ut_us % 1000000ULL);
+    ru[2] = (long)(st_us / 1000000ULL);
+    ru[3] = (long)(st_us % 1000000ULL);
+}
+
 //从用户空间拷贝字符串
 long strncpy_from_user(char *dst, const void *src, long max){
     uintptr_t uaddr = (uintptr_t)src;
@@ -3486,6 +3495,15 @@ long sys_waitpid(long pid, long wstatus, long options, long a4, long a5, long a6
 	if(wstatus){
 		if(copy_to_user((void*)wstatus, &code, sizeof(code)))return -EFAULT;
 	}
+	if(current_task){
+		current_task->cutime_us += zombie->utime_us + zombie->cutime_us;
+		current_task->cstime_us += zombie->stime_us + zombie->cstime_us;
+	}
+	if(a4){
+		long ru[18];
+		fill_rusage(ru, zombie->utime_us + zombie->cutime_us, zombie->stime_us + zombie->cstime_us);
+		if(copy_to_user((void*)a4, ru, sizeof(ru)))return -EFAULT;
+	}
 	if(!(options & WNOWAIT))TaskKill(zombie);//释放内核栈/mm/task_struct
 	return ret;
 }
@@ -3744,11 +3762,15 @@ long syscall_dispatch(long num, long a1, long a2, long a3, long a5, long a6){
     //获取处理函数
    syscall_fn fn = syscall_table[num];
    if(!fn)return -ENOSYS;
+   TaskAcctTime(1);//进入内核前的用户态时间
+   if(current_task)current_task->acct_mode = 0;
    long a4 = *(long*)(user_kernel_stack_top - 128 + 40);
    PtraceSyscallEntry(num, a1, a2, a3, a4, a5, a6);//被跟踪时可能在入口停下
    long ret = fn(a1, a2, a3, a4, a5, a6);//调用处理函数
    PtraceSyscallExit(ret);//被跟踪时可能在出口停下
    JobStopWait();//被SIGSTOP停住时阻塞在这里
+   TaskAcctTime(0);//本次系统调用消耗的内核态时间
+   if(current_task)current_task->acct_mode = 1;
 	return ret;
 }
 
@@ -4806,6 +4828,39 @@ static long sys_reboot(long magic,long magic2,long cmd,long arg,long a5,long a6)
 	return 0;
 }
 
+//getrusage: 返回当前任务或已回收子进程的CPU时间
+static long sys_getrusage(long who, long usage, long a3, long a4, long a5, long a6){
+    (void)a3;(void)a4;(void)a5;(void)a6;
+    int w = (int)who;
+    if(w != 0 && w != -1 && w != 1)return -EINVAL;
+    if(!usage)return -EFAULT;
+    uint64_t ut = 0, st = 0;
+    if(current_task){
+        if(w == -1){ ut = current_task->cutime_us; st = current_task->cstime_us; }
+        else{ ut = current_task->utime_us; st = current_task->stime_us; }
+    }
+    long ru[18];
+    fill_rusage(ru, ut, st);
+    if(copy_to_user((void*)usage, ru, sizeof(ru)))return -EFAULT;
+    return 0;
+}
+
+//times:返回开机以来的滴答数与本任务/子进程CPU时间(单位10ms)
+static long sys_times(long buf, long b, long c, long d, long e, long f){
+    (void)b;(void)c;(void)d;(void)e;(void)f;
+    if(buf){
+        long tms[4] = {0,0,0,0};
+        if(current_task){
+            tms[0] = (long)(current_task->utime_us / 10000ULL);
+            tms[1] = (long)(current_task->stime_us / 10000ULL);
+            tms[2] = (long)(current_task->cutime_us / 10000ULL);
+            tms[3] = (long)(current_task->cstime_us / 10000ULL);
+        }
+        if(copy_to_user((void*)buf, tms, sizeof(tms)))return -EFAULT;
+    }
+    return (long)SYSTEM_TimerTicks;
+}
+
 static long sys_getresuid(long r, long e, long s, long a4, long a5, long a6){
     (void)a4;(void)a5;(void)a6;
     if(!current_task)return -EPERM;
@@ -4868,6 +4923,8 @@ void InitSyscall(void){
 	syscall_table[SYS_CAPSET]          = sys_capset;
 	syscall_table[SYS_GETRLIMIT]       = sys_getrlimit;
 	syscall_table[SYS_SETRLIMIT]       = sys_setrlimit;
+	syscall_table[SYS_GETRUSAGE]       = sys_getrusage;
+	syscall_table[SYS_TIMES]           = sys_times;
 	syscall_table[SYS_GETPRIORITY]     = sys_getpriority;
 	syscall_table[SYS_SETPRIORITY]     = sys_setpriority;
 	syscall_table[SYS_GETRANDOM]       = sys_getrandom;

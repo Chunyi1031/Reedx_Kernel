@@ -15,6 +15,7 @@
 #include <irq.h>
 #include <spinlock.h>
 #include <desc.h>
+#include <delay.h>
 
 #define IA32_FS_BASE 0xC0000100
 
@@ -111,6 +112,37 @@ static inline uint64_t task_irq_save(void){
 //恢复中断标志
 static inline void task_irq_restore(uint64_t f){
     __asm__ volatile("pushq %0\n\tpopfq" :: "g"(f) : "memory", "cc");
+}
+
+//上次CPU记账的TSC
+static uint64_t g_acct_last_tsc = 0;
+
+//把距上次记账的CPU时间累计到当前任务
+void TaskAcctTime(int user){
+    uint64_t f = task_irq_save();
+    uint64_t now = rdtsc();
+    if(!g_acct_last_tsc){
+        g_acct_last_tsc = now;
+        task_irq_restore(f);
+        return;
+    }
+    uint64_t dt = now - g_acct_last_tsc;
+    g_acct_last_tsc = now;
+    if(current_task && current_task->mm && tsc_freq_hz){
+        uint64_t tpu = tsc_freq_hz / 1000000ULL;
+        if(!tpu)tpu = 1;
+        uint64_t us = dt / tpu;
+        if(user)current_task->utime_us += us;
+        else current_task->stime_us += us;
+    }
+    task_irq_restore(f);
+}
+
+//重置CPU计时起点
+void TaskAcctReset(void){
+    uint64_t f = task_irq_save();
+    g_acct_last_tsc = rdtsc();
+    task_irq_restore(f);
 }
 
 //给root的所有子孙进程投递信号
@@ -397,6 +429,7 @@ int TaskGetAll(task_struct **buf, int max){
 }
 
 void TaskExit(){
+    if(current_task)TaskAcctTime(current_task->acct_mode ? 1 : 0);
     current_task->state = TASK_TERMINATED;//标记为僵尸
     //僵尸重新挂回任务链表,同时发出cgroup成员变化通知
     {
@@ -880,10 +913,12 @@ void schedule(){
         //切换FS段基址
         if(prev->mm) prev->fs_base = task_rdmsr(IA32_FS_BASE);
         if(next->mm)task_wrmsr(IA32_FS_BASE, next->fs_base);
+        if(current_task)TaskAcctTime(current_task->acct_mode ? 1 : 0);
         current_task = next;
         __asm__ volatile("fxsave %0" : "=m"(prev->fpu) : : "memory");
         __asm__ volatile("fxrstor %0" : : "m"(next->fpu) : "memory");
         switch_to(&prev->context.rsp, &next->context.rsp);//切换任务上下文
+        TaskAcctReset();//本任务被重新调度回来后重新计时
     }
     //清理终止任务
     {

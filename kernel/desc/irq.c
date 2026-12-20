@@ -31,6 +31,11 @@ void send_eoi(uint8_t irq){
 
 void irq_dispatch(uint32_t vector, uint64_t *frame){
 	PRINTK_in_irq ++;//标记进入中断上下文
+	if(current_task && frame){
+		int user = ((frame[19] & 3) == 3) ? 1 : 0;
+		current_task->acct_mode = (uint8_t)user;
+		TaskAcctTime(user);
+	}
 	vector -= IRQ_VECTOR_BASE;
 	switch (vector) {
 	case IRQ_TIMER:

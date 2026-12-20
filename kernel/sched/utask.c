@@ -40,6 +40,7 @@ task_struct* CreateProcess(uintptr_t entry, mm_struct* mm, const char* name) {
     task->state = TASK_READY;
     waitq_init(&task->child_wq);
     task->mm = mm;
+    task->acct_mode = 1;//新用户任务从用户态开始
     task->kernel_stack = stack;
     task->stack_size = TASK_KERNEL_STACK_PAGES * 4096;
     strcpy(task->name, name);
