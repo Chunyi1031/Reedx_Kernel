@@ -112,6 +112,7 @@ typedef struct fat32_fs {
     uint32_t alloc_hint;  //空闲簇扫描起点
     uint32_t fsinfo_sector;//FSInfo扇区号
     int32_t  free_count;  //FSInfo里记录的空闲簇数
+    _Bool    fsinfo_valid;//FSInfo扇区签名有效
     uint8_t  *cluster_buf;//簇缓冲(虚拟地址)
 } fat32_fs_t;
 
@@ -366,17 +367,47 @@ static uint32_t fat_alloc_cluster(uint32_t prev_clu){
     return clu;
 }
 
-//更新 FSInfo 里的空闲簇数(delta 为负表示分配了簇)
-static void fat_fsinfo_add(int32_t delta){
-    if(!g_fat.fsinfo_sector || g_fat.free_count < 0)return;
-    int32_t v = g_fat.free_count + delta;
-    if(v < 0)v = 0;
-    if((uint32_t)v > g_fat.total_clusters)v = (int32_t)g_fat.total_clusters;
-    g_fat.free_count = v;
+//扫描FAT表统计空闲簇数, 失败返回-1
+static int32_t fat_count_free_clusters(void){
+    uint32_t total = g_fat.total_clusters + 2;
+    uint32_t entries_per_sec = g_fat.bps / 4;
+    uint8_t sec[512];
+    int32_t freec = 0;
+    for(uint32_t s = 0; s < g_fat.fat_sz; s++){
+        if(fat_read_sectors(g_fat.fat_start + s, sec, 1))return -1;
+        for(uint32_t i = 0; i < entries_per_sec; i++){
+            uint32_t c = s * entries_per_sec + i;
+            if(c < 2 || c >= total)continue;
+            uint32_t v = *(uint32_t*)(sec + i * 4) & 0x0FFFFFFF;
+            if(v == FAT_CLUSTER_FREE)freec ++;
+        }
+    }
+    return freec;
+}
+
+//把空闲簇数写回FSInfo扇区
+static void fat_fsinfo_store(void){
+    if(!g_fat.fsinfo_valid || !g_fat.fsinfo_sector || g_fat.free_count < 0)return;
     uint8_t sec[512];
     if(fat_read_sectors(g_fat.part_lba + g_fat.fsinfo_sector, sec, 1))return;
-    *(uint32_t*)(sec + 488) = (uint32_t)v;
+    *(uint32_t*)(sec + 488) = (uint32_t)g_fat.free_count;
     fat_write_sectors(g_fat.part_lba + g_fat.fsinfo_sector, sec, 1);
+}
+
+//更新 FSInfo 里的空闲簇数(delta 为负表示分配了簇)
+static void fat_fsinfo_add(int32_t delta){
+    if(g_fat.free_count < 0){
+        //FSInfo 未记录空闲数: 扫描FAT得到当前值
+        int32_t n = fat_count_free_clusters();
+        if(n < 0)return;
+        g_fat.free_count = n;
+    }else{
+        int32_t v = g_fat.free_count + delta;
+        if(v < 0)v = 0;
+        if((uint32_t)v > g_fat.total_clusters)v = (int32_t)g_fat.total_clusters;
+        g_fat.free_count = v;
+    }
+    fat_fsinfo_store();
 }
 
 //释放整条簇链
@@ -1277,6 +1308,7 @@ int fat32_mount(struct disk_info *disk){
     //读入FSInfo
     g_fat.fsinfo_sector = bpb->fsinfo_sector;
     g_fat.free_count = -1;
+    g_fat.fsinfo_valid = false;
     if(g_fat.fsinfo_sector && g_fat.fsinfo_sector < g_fat.rsvd){
         uint8_t fi[512];
         if(fat_read_sectors(g_fat.part_lba + g_fat.fsinfo_sector, fi, 1) == 0){
@@ -1284,15 +1316,52 @@ int fat32_mount(struct disk_info *disk){
             uint32_t stru = *(uint32_t*)(fi + 484);
             uint32_t trai = *(uint32_t*)(fi + 508);
             uint32_t freev = *(uint32_t*)(fi + 488);
-            if(lead == 0x41615252 && stru == 0x61417272 && trai == 0xAA550000 &&
-               freev != 0xFFFFFFFF && freev <= g_fat.total_clusters)
-                g_fat.free_count = (int32_t)freev;
+            if(lead == 0x41615252 && stru == 0x61417272 && trai == 0xAA550000){
+                g_fat.fsinfo_valid = true;
+                if(freev != 0xFFFFFFFF && freev <= g_fat.total_clusters)
+                    g_fat.free_count = (int32_t)freev;
+            }
         }
     }
     //分配簇缓冲
     g_fat.cluster_buf = (uint8_t*)PHYS_TO_VIRT((uintptr_t)Pmm_Malloc((int)((g_fat.bpc + 4095) / 4096)));
     if(!g_fat.cluster_buf)return 4;
     return 0;
+}
+
+//FAT32底层块设备
+struct bdev *fat32_bdev(void){
+    return g_fat.bdev;
+}
+
+//填FAT32容量与空闲簇统计
+int fat32_statfs(kstatfs_t *st){
+    if(!st || !g_fat.disk)return -EINVAL;
+    if(g_fat.free_count < 0){
+        int32_t n = fat_count_free_clusters();
+        if(n >= 0){
+            g_fat.free_count = n;
+            fat_fsinfo_store();
+        }
+    }
+    memset(st, 0, sizeof(*st));
+    st->f_type    = 0x4D44;
+    st->f_bsize   = (long)g_fat.bpc;
+    st->f_frsize  = (long)g_fat.bpc;
+    st->f_blocks  = (long)g_fat.total_clusters;
+    long freec = (g_fat.free_count >= 0) ? (long)g_fat.free_count : 0;
+    st->f_bfree   = freec;
+    st->f_bavail  = freec;
+    st->f_files   = 0;
+    st->f_ffree   = 0;
+    st->f_namelen = 255;
+    return 0;
+}
+
+//把FAT32的脏块刷盘
+int fat32_sync(void){
+    if(!g_fat.bdev)return 0;
+    return BCacheSyncBdev(g_fat.bdev);
 }
 
 //FAT32根目录节点

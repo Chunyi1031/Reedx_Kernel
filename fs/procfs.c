@@ -16,6 +16,8 @@
 #include <anon.h>
 #include <print.h>
 #include <signals.h>
+#include <cpu.h>
+#include <drives/blkdev.h>
 
 #define PROC_BUF_MAX 3072//单个伪文件内容上限
 
@@ -243,23 +245,94 @@ static struct inode *proc_iget(struct super_block *sb, uint64_t ino, uint32_t ki
     return inode;
 }
 
+//写字符串并保证结尾'\0'
+static int proc_put_str(char *out, int cap, int pos, const char *s){
+    while(*s && pos < cap - 1)out[pos++] = *s++;
+    out[pos] = 0;
+    return pos;
+}
+
+//特性位表
+static const struct {
+    uint8_t word;
+    uint8_t bit;
+    const char *name;
+} g_cpu_flag_names[] = {
+    //叶1 EDX
+    {0,0,"fpu"},{0,1,"vme"},{0,2,"de"},{0,3,"pse"},{0,4,"tsc"},{0,5,"msr"},
+    {0,6,"pae"},{0,7,"mce"},{0,8,"cx8"},{0,9,"apic"},{0,11,"sep"},{0,12,"mtrr"},
+    {0,13,"pge"},{0,14,"mca"},{0,15,"cmov"},{0,16,"pat"},{0,17,"pse36"},
+    {0,18,"psn"},{0,19,"clflush"},{0,21,"ds"},{0,22,"acpi"},{0,23,"mmx"},
+    {0,24,"fxsr"},{0,25,"sse"},{0,26,"sse2"},{0,27,"ss"},{0,28,"ht"},{0,29,"tm"},
+    {0,30,"ia64"},{0,31,"pbe"},
+    //叶1 ECX
+    {1,0,"sse3"},{1,1,"pclmulqdq"},{1,2,"dtes64"},{1,3,"monitor"},{1,4,"ds_cpl"},
+    {1,5,"vmx"},{1,6,"smx"},{1,7,"est"},{1,8,"tm2"},{1,9,"ssse3"},{1,10,"cnxt-id"},
+    {1,11,"sdbg"},{1,12,"fma"},{1,13,"cx16"},{1,14,"xtpr"},{1,15,"pdcm"},
+    {1,17,"pcid"},{1,18,"dca"},{1,19,"sse4_1"},{1,20,"sse4_2"},{1,21,"x2apic"},
+    {1,22,"movbe"},{1,23,"popcnt"},{1,24,"tsc_deadline_timer"},{1,25,"aes"},
+    {1,26,"xsave"},{1,27,"osxsave"},{1,28,"avx"},{1,29,"f16c"},{1,30,"rdrand"},
+    {1,31,"hypervisor"},
+    //扩展叶0x80000001 EDX/ECX
+    {2,11,"syscall"},{2,20,"nx"},{2,29,"lm"},
+    {3,0,"lahf_lm"},{3,5,"abm"},{3,6,"sse4a"},{3,20,"svm"},
+    //叶7 EBX
+    {4,0,"fsgsbase"},{4,3,"bmi1"},{4,5,"avx2"},{4,7,"smep"},{4,8,"bmi2"},
+    {4,9,"erms"},{4,10,"invpcid"},{4,11,"rtm"},{4,14,"mpx"},{4,16,"avx512f"},
+    {4,17,"avx512dq"},{4,18,"rdseed"},{4,19,"adx"},{4,20,"smap"},{4,23,"clflushopt"},
+    {4,28,"sha"},{4,29,"avx512bw"},{4,30,"avx512vl"},
+    //叶7 ECX
+    {5,2,"umip"},{5,3,"pku"},{5,16,"la57"},
+};
+
 //CPU厂商与型号
 static int proc_gen_cpuinfo(char *out, int cap){
-    uint32_t eax, ebx, ecx, edx;
-    char vendor[13];
-    __asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(0));
-    memcpy(vendor + 0, &ebx, 4);
-    memcpy(vendor + 4, &edx, 4);
-    memcpy(vendor + 8, &ecx, 4);
-    vendor[12] = 0;
-    __asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(1));
-    uint32_t family = (eax >> 8) & 0xF;
-    uint32_t model  = (eax >> 4) & 0xF;
-    if(family == 0xF)family += (eax >> 20) & 0xFF;
-    if(family == 0x6 || family == 0xF)model += ((eax >> 16) & 0xF) << 4;
-    return sprintf(out,"vendor_id\t: %s\ncpu family\t: %u\nmodel\t\t: %u\n"
-                        "stepping\t: %u\n",
-                   vendor, (unsigned)family, (unsigned)model, (unsigned)(eax & 0xF));
+    const cpuinfo_x86_t *cpu = GetCpuInfo();
+    char line[160];
+    int pos = 0;
+    sprintf(line, "processor\t: 0\n");
+    pos = proc_put_str(out, cap, pos, line);
+    sprintf(line, "vendor_id\t: %s\n", cpu->x86_vendor_id);
+    pos = proc_put_str(out, cap, pos, line);
+    sprintf(line, "cpu family\t: %u\n", (unsigned)cpu->x86);
+    pos = proc_put_str(out, cap, pos, line);
+    sprintf(line, "model\t\t: %u\n", (unsigned)cpu->x86_model);
+    pos = proc_put_str(out, cap, pos, line);
+    if(cpu->x86_model_id[0]){
+        sprintf(line, "model name\t: %s\n", cpu->x86_model_id);
+        pos = proc_put_str(out, cap, pos, line);
+    }
+    sprintf(line, "stepping\t: %u\n", (unsigned)cpu->x86_stepping);
+    pos = proc_put_str(out, cap, pos, line);
+    if(cpu->x86_cache_size){
+        sprintf(line, "cache size\t: %u KB\n", (unsigned)cpu->x86_cache_size);
+        pos = proc_put_str(out, cap, pos, line);
+    }
+    if(cpu->x86_max_cores){
+        sprintf(line, "siblings\t: %u\n", (unsigned)cpu->x86_max_cores);
+        pos = proc_put_str(out, cap, pos, line);
+    }
+    sprintf(line, "cpu cores\t: %u\n", (unsigned)(cpu->x86_max_cores ? cpu->x86_max_cores : 1));
+    pos = proc_put_str(out, cap, pos, line);
+    if(cpu->initial_apicid){
+        sprintf(line, "apicid\t\t: %u\n", (unsigned)cpu->initial_apicid);
+        pos = proc_put_str(out, cap, pos, line);
+    }
+    pos = proc_put_str(out, cap, pos, "flags\t\t:");
+    for(unsigned i = 0; i < sizeof(g_cpu_flag_names) / sizeof(g_cpu_flag_names[0]); i++){
+        uint32_t word = g_cpu_flag_names[i].word;
+        uint32_t bit = g_cpu_flag_names[i].bit;
+        if(!(cpu->x86_capability[word] & (1U << bit)))continue;
+        pos = proc_put_str(out, cap, pos, " ");
+        pos = proc_put_str(out, cap, pos, g_cpu_flag_names[i].name);
+    }
+    pos = proc_put_str(out, cap, pos, "\n");
+    if(cpu->x86_phys_bits || cpu->x86_virt_bits){
+        sprintf(line, "address sizes\t: %u bits physical, %u bits virtual\n",
+                (unsigned)cpu->x86_phys_bits, (unsigned)cpu->x86_virt_bits);
+        pos = proc_put_str(out, cap, pos, line);
+    }
+    return pos;
 }
 
 //内存用量
@@ -314,6 +387,31 @@ static int proc_gen_stat_sys(char *out, int cap){
         (unsigned long)btime, ntask);
 }
 
+static const char *proc_mount_source(struct vfsmount *m, char *buf, int cap){
+    struct super_block *sb = m ? m->mnt_sb : NULL;
+    if(sb && sb->s_bdev && sb->s_bdev->bd_name[0]){
+        if(sb->s_bdev->bd_name[0] == '/'){
+            int n = 0;
+            while(sb->s_bdev->bd_name[n] && n < cap - 1){
+                buf[n] = sb->s_bdev->bd_name[n];
+                n ++;
+            }
+            buf[n] = 0;
+        }else{
+            sprintf(buf, "/dev/%s", sb->s_bdev->bd_name);
+        }
+        return buf;
+    }
+    return (sb && sb->s_type_name[0]) ? sb->s_type_name : "none";
+}
+
+//对外显示的fstype名
+static const char *proc_fs_type(struct vfsmount *m){
+    const char *type = (m && m->mnt_sb && m->mnt_sb->s_type_name[0]) ? m->mnt_sb->s_type_name : "unknown";
+    if(strcmp(type, "procfs") == 0)return "proc";
+    return type;
+}
+
 //挂载表
 typedef struct proc_mounts_ctx {
     char *buf;
@@ -336,8 +434,11 @@ static void proc_mounts_one(struct vfsmount *m, void *ctx){
         p.mnt = NULL;
     }
     if(d_path(&p, path, (int)sizeof(path)) < 0)return;
-    const char *type = (m->mnt_sb && m->mnt_sb->s_type_name[0]) ? m->mnt_sb->s_type_name : "unknown";
-    int n = sprintf(c->buf + c->len, "%s %s %s rw 0 0\n",path,type,type);
+    char src[128];
+    const char *source = proc_mount_source(m, src, (int)sizeof(src));
+    const char *type = proc_fs_type(m);
+    const char *mopts = (m->mnt_flags & MS_RDONLY) ? "ro" : "rw";
+    int n = sprintf(c->buf + c->len, "%s %s %s %s 0 0\n", source, path, type, mopts);
     if(n > 0)c->len += n;
 }
 
@@ -533,12 +634,14 @@ static void proc_mountinfo_one(struct vfsmount *m, void *ctx){
             memcpy(path + pl, tmp, (size_t)pp + 1);
         }
     }
-    const char *type = (m->mnt_sb && m->mnt_sb->s_type_name[0]) ? m->mnt_sb->s_type_name : "unknown";
+    char src[128];
+    const char *source = proc_mount_source(m, src, (int)sizeof(src));
+    const char *type = proc_fs_type(m);
     unsigned dev = (m->mnt_sb && m->mnt_sb->s_dev > 0) ? (unsigned)m->mnt_sb->s_dev : 0;
     unsigned parent = m->mnt_parent ? m->mnt_parent->mnt_id : m->mnt_id;
     const char *mopts = (m->mnt_flags & MS_RDONLY) ? "ro" : "rw";
     const char *sopts = (m->mnt_sb && (m->mnt_sb->s_flags & MS_RDONLY)) ? "ro" : "rw";
-    int n = sprintf(c->buf + c->len, "%u %u 0:%u / %s %s - %s %s %s\n",(unsigned)m->mnt_id, parent, dev, path, mopts, type, type, sopts);
+    int n = sprintf(c->buf + c->len, "%u %u 0:%u / %s %s - %s %s %s\n",(unsigned)m->mnt_id, parent, dev, path, mopts, type, source, sopts);
     if(n > 0)c->len += n;
 }
 

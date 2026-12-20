@@ -828,6 +828,7 @@ static long sys_fsync(long fd, long b, long c, long a4, long a5, long a6){
 		if(!current_task || fd >= MAX_FD || !current_task->files[fd].used)return -EBADF;
 	}
 	if(current_task && current_task->mm && fd < MAX_FD)vmm_sync_file(current_task->mm, &current_task->files[fd]);
+	FsSync();
 	return 0;
 }
 

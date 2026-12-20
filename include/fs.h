@@ -189,6 +189,9 @@ int FsGetdents(fs_file_t *f, void *buf, uint64_t len);//读取目录项到缓冲
 //FAT32
 int fat32_mount(struct disk_info *disk);//挂载FAT32分区
 fs_node_t *fat32_root(void);//FAT32根目录节点
+int fat32_statfs(kstatfs_t *st);//填FAT32容量与空闲簇统计
+int fat32_sync(void);//把FAT32的脏块刷盘
+struct bdev *fat32_bdev(void);//FAT32底层块设备
 //FAT32在新VFS上的适配
 uint32_t FatVfsInodeSize(void);
 const struct super_operations *FatVfsSuperOps(void);

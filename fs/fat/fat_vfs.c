@@ -245,8 +245,24 @@ static void fat_vfs_evict_inode(struct inode *inode){
     if(fi)fi->node = NULL;   //节点由 FAT 自己的缓存管理
 }
 
+static int fat_vfs_statfs(struct super_block *sb, void *kstatfs){
+    kstatfs_t *st = (kstatfs_t*)kstatfs;
+    if(!sb || !st)return -EINVAL;
+    int r = fat32_statfs(st);
+    if(r == 0)st->f_type = (long)sb->s_magic;
+    return r;
+}
+
+static int fat_vfs_sync_fs(struct super_block *sb, int wait){
+    (void)sb;
+    (void)wait;
+    return fat32_sync();
+}
+
 static const struct super_operations g_fat_sop = {
     .evict_inode = fat_vfs_evict_inode,
+    .sync_fs     = fat_vfs_sync_fs,
+    .statfs      = fat_vfs_statfs,
 };
 
 uint32_t FatVfsInodeSize(void){
@@ -282,5 +298,6 @@ struct dentry *FatVfsFillSuper(struct super_block *sb){
     sb->s_root = d;
     sb->s_root_inode = root;
     sb->s_mode_policy = fat_mode_policy;
+    sb->s_bdev = fat32_bdev();
     return d;
 }

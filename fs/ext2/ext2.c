@@ -603,8 +603,8 @@ static void ext2_commit(ext2_sb_info_t *s){
         if(ext2_bwrite(s, (uint64_t)s->desc_blk * s->block_size, s->gdt, bytes) == 0)
             s->gdt_dirty = false;
     }
-    //脏页延迟回写: 每秒最多刷一次盘, 否则每写一次就整盘刷缓存, 写密集的操作
-    //(比如 Python 生成 .pyc)会被拖垮。真正卸载时会强制刷(见 ext2_sync_fs)
+    //脏页延迟回写: 每秒最多刷一次盘, 写密集操作不会被拖垮
+    //关机/卸载/fsync 时 ext2_sync_fs 会强制 BCacheSyncBdev 全部落盘
     uint64_t now = SYSTEM_TimerTicks;
     if(s->last_sync && now - s->last_sync < OS_TICK_HZ)return;
     s->last_sync = now;
