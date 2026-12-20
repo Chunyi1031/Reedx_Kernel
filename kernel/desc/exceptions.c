@@ -340,8 +340,7 @@ void interrupt_PF(exc_frame_t *f){
 			vm_area_t *vma = find_vma(current_task->mm, fault_addr);
 			if (vma) {
 				//权限检查
-				_Bool priv_file = (vma->vm_file && !(vma->vm_flags & VM_SHARED));
-				if ((error_code & PF_ERR_WRITE) && !(vma->vm_flags & VM_WRITE) && !priv_file) goto pf_error;
+				if ((error_code & PF_ERR_WRITE) && !(vma->vm_flags & VM_WRITE)) goto pf_error;
 				if ((error_code & PF_ERR_EXEC) && !(vma->vm_flags & VM_EXEC))goto pf_error;
 				//构造页表项
 				uintptr_t page_vaddr = fault_addr & PAGE_MASK;
@@ -360,6 +359,20 @@ void interrupt_PF(exc_frame_t *f){
 					current_task->mm->rss++;
 					return;
 				}
+				if (vma->vm_file && !(vma->vm_flags & VM_SHARED) &&
+				   !((error_code & PF_ERR_WRITE) && (vma->vm_flags & VM_WRITE))) {
+					uintptr_t spage = vmm_file_shared_page(vma, page_vaddr);
+					if (spage) {
+						flags |= PTE_SHARED_FILE;
+						if (!(vma->vm_flags & VM_EXEC) && cpu_nx_enabled) flags |= PTE_NO_EXECUTE;
+						if (vmm_map_user_page(current_task->mm, page_vaddr, spage, flags) != 0) {
+							vmm_file_shared_unref(vma, page_vaddr);
+							goto pf_error;
+						}
+						current_task->mm->rss++;
+						return;
+					}
+				}
 				//分配物理页
 				void *paddr = Pmm_Malloc(1);
 				if (!paddr) goto pf_error;
@@ -370,10 +383,8 @@ void interrupt_PF(exc_frame_t *f){
 						Pmm_Free(paddr, 1);
 						goto pf_error;
 					}
-					flags |= PTE_COW;//页先只读并打COW标记,写时复制成匿名页
-				} else {
-					if (vma->vm_flags & VM_WRITE) flags |= PTE_WRITABLE;
 				}
+				if (vma->vm_flags & VM_WRITE) flags |= PTE_WRITABLE;
 				if (!(vma->vm_flags & VM_EXEC) && cpu_nx_enabled) flags |= PTE_NO_EXECUTE;
 				//映射（用户页表 CR3 下安全：页表遍历经高半，不用 get_pte/vmm_map_page）
 				if (vmm_map_user_page(current_task->mm, page_vaddr, (uintptr_t)paddr, flags) != 0) {
@@ -407,6 +418,21 @@ void interrupt_PF(exc_frame_t *f){
 			if(!vma && fault_addr >= current_task->mm->start_brk && fault_addr < current_task->mm->brk){
 				if(do_wp_page(current_task->mm, fault_addr) == 0)return;
 				if(do_wp_fix(current_task->mm, fault_addr) == 0)return;
+			}
+			if (vma && vma->vm_file && !(vma->vm_flags & VM_SHARED) && (vma->vm_flags & VM_WRITE)) {
+				uintptr_t *spte = (uintptr_t*)get_pte((uintptr_t)current_task->mm->pgd, fault_addr & PAGE_MASK, 0, 0);
+				if (spte && ((*spte) & PTE_PRESENT) && ((*spte) & PTE_SHARED_FILE)) {
+					uintptr_t oldp = pte_get_paddr(*spte);
+					void *np = Pmm_Malloc(1);
+					if (!np) goto pf_error;
+					memcpy((void*)PHYS_TO_VIRT((uintptr_t)np), (void*)PHYS_TO_VIRT(oldp), PAGE_SIZE);
+					uint64_t nf = PTE_PRESENT | PTE_USER | PTE_WRITABLE;
+					if (!(vma->vm_flags & VM_EXEC) && cpu_nx_enabled) nf |= PTE_NO_EXECUTE;
+					*spte = (uintptr_t)np | nf;
+					__asm__ volatile("invlpg (%0)" : : "r"(fault_addr & PAGE_MASK) : "memory");
+					vmm_file_shared_unref(vma, fault_addr & PAGE_MASK);
+					return;
+				}
 			}
 			if (vma) {
 				uintptr_t *cow_pte = (uintptr_t*)get_pte((uintptr_t)current_task->mm->pgd, fault_addr & PAGE_MASK, 0, 0);

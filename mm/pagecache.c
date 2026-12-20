@@ -13,8 +13,8 @@
 #include <print.h>
 
 //条目上限(缓存页数上限)与默认容量
-#define PC_MAX_ENTRIES  8192
-#define PC_DEF_ENTRIES  4096            //默认16MB
+#define PC_MAX_ENTRIES  32768
+#define PC_DEF_ENTRIES  4096//初始16MB,FsInit按内存调上限
 #define PC_MIN_ENTRIES  256
 //哈希桶(2的幂)
 #define PC_HASH_BITS    10

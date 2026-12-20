@@ -16,6 +16,7 @@
 #include <vfs.h>
 #include <signals.h>
 #include <anon.h>
+#include <irq.h>
 
 //clone(2)标志位
 #define CLONE_SETTLS 0x00080000

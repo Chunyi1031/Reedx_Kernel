@@ -277,6 +277,16 @@ void TaskListRemove(task_struct* t){
     task_irq_restore(f);
 }
 
+//把任务插到任务链表头部, 唤醒的任务优先被调度
+static void TaskListAddHead(task_struct* t){
+    if (!t) return;
+    uint64_t f = task_irq_save();
+    if (list_has_node(&t->list))list_del(&t->list);
+    list_add(&t->list, &task_list_head);
+    t->state = TASK_READY;
+    task_irq_restore(f);
+}
+
 task_struct* TaskFind(pid_t pid){
     if (pid <= 0) return NULL;
     uint64_t f = task_irq_save();
@@ -508,7 +518,6 @@ void TaskKill(task_struct* t){
         t->fs_mntns = NULL;
     }
     SignalFree(t);//释放信号动作表
-    memset(t,0,TASK_STRUCT_PAGES * 4096);
     Pmm_Free((void*)VIRT_TO_PHYS((uintptr_t)t),TASK_STRUCT_PAGES);
     sti();
 }
@@ -535,7 +544,7 @@ static void wake_up_one(wait_queue_head_t *wq){
     task = container_of(wq->next, task_struct, wait_node);
     list_del(&task->wait_node);
     task->wake_up_ticks = 0;
-    if(task->state == TASK_BLOCKED)TaskListAdd(task);
+    if(task->state == TASK_BLOCKED)TaskListAddHead(task);
     task_irq_restore(f);
 }
 
@@ -558,7 +567,7 @@ void TaskWake(task_struct *t){
     uint64_t f = task_irq_save();
     if(list_has_node(&t->wait_node))list_del(&t->wait_node);
     t->wake_up_ticks = 0;
-    if(t->state == TASK_BLOCKED)TaskListAdd(t);
+    if(t->state == TASK_BLOCKED)TaskListAddHead(t);
     task_irq_restore(f);
 }
 

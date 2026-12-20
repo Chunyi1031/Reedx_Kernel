@@ -12,6 +12,7 @@
 #include <print.h>
 #include <serial.h>
 #include <mm/pagecache.h>
+#include <mm/pmm.h>
 #include <drives/bcache.h>
 #include <drives/cdev.h>
 #include <drives/disk.h>
@@ -1640,6 +1641,14 @@ void FsInit(struct disk_info *disk){
     FsVfsInit();
     BCacheInit(BC_MAX_PAGES);//块缓存初始化
     PageCacheInit();//初始化文件页缓存
+    //按物理内存比例放大缓存上限, 避免反复exec时文件页被挤出
+    uint64_t total = GetMemoryTotalSize();
+    if(total){
+        uint64_t pc = (total >> 4) / PAGE_SIZE;//占物理内存1/16
+        uint64_t bc = (total >> 5) / PAGE_SIZE;//占物理内存1/32
+        if(pc > 4096)PageCacheSetLimit(pc);
+        if(bc > 4096)BCacheSetLimit(bc);
+    }
     _Bool ext2_root = (mount_root_ext2() == 0);//先尝试挂载ext2
     //其次尝试FAT32,最后RamFS
     if(!ext2_root && !(disk && (fat32_mount(disk) == 0) && mount_root("vfat", 0x4D44,FatVfsInodeSize(),FatVfsSuperOps(),FatVfsFillSuper) == 0)){

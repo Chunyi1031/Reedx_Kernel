@@ -227,10 +227,12 @@ typedef struct fpage_ent {
     uintptr_t     fp_page;    //物理页
     uint32_t      fp_refs;    //被映射次数
     uint32_t      fp_next;    //哈希链/空闲链
+    uint32_t      fp_phnext;  //按物理页地址哈希的链
 } fpage_ent_t;
 
 static fpage_ent_t g_fp_ent[FP_MAX_ENTRIES];
 static uint32_t    g_fp_hash[FP_HASH_SIZE];
+static uint32_t    g_fp_phash[FP_HASH_SIZE];
 static uint32_t    g_fp_free;
 static _Bool       g_fp_inited;
 static spinlock_t  g_fp_lock = {0};
@@ -243,11 +245,24 @@ static uint32_t fp_hash(struct inode *ino, uint64_t pgoff){
     return (uint32_t)(h & (FP_HASH_SIZE - 1));
 }
 
+//按物理页地址取哈希桶
+static uint32_t fp_phash(uintptr_t page){
+    uint64_t h = (uint64_t)page * 0x9E3779B97F4A7C15ULL;
+    h ^= h >> 29;
+    return (uint32_t)(h & (FP_HASH_SIZE - 1));
+}
+
 //初始化文件页缓存
 static void fp_init(void){
     if(g_fp_inited)return;
-    for(uint32_t i = 0; i < FP_HASH_SIZE; i ++)g_fp_hash[i] = FP_NIL;
-    for(uint32_t i = 0; i < FP_MAX_ENTRIES; i ++)g_fp_ent[i].fp_next = (i + 1 < FP_MAX_ENTRIES) ? (i + 1) : FP_NIL;
+    for(uint32_t i = 0; i < FP_HASH_SIZE; i ++){
+        g_fp_hash[i] = FP_NIL;
+        g_fp_phash[i] = FP_NIL;
+    }
+    for(uint32_t i = 0; i < FP_MAX_ENTRIES; i ++){
+        g_fp_ent[i].fp_next = (i + 1 < FP_MAX_ENTRIES) ? (i + 1) : FP_NIL;
+        g_fp_ent[i].fp_phnext = FP_NIL;
+    }
     g_fp_free = 0;
     g_fp_inited = true;
 }
@@ -269,10 +284,16 @@ static void fp_remove(uint32_t i){
         if(*pp == i){ *pp = g_fp_ent[i].fp_next; break; }
         pp = &g_fp_ent[*pp].fp_next;
     }
+    uint32_t *qp = &g_fp_phash[fp_phash(g_fp_ent[i].fp_page)];
+    while(*qp != FP_NIL){
+        if(*qp == i){ *qp = g_fp_ent[i].fp_phnext; break; }
+        qp = &g_fp_ent[*qp].fp_phnext;
+    }
     Pmm_Free((void*)g_fp_ent[i].fp_page, 1);
     g_fp_ent[i].fp_inode = NULL;
     g_fp_ent[i].fp_page  = 0;
     g_fp_ent[i].fp_refs  = 0;
+    g_fp_ent[i].fp_phnext = FP_NIL;
     g_fp_ent[i].fp_next  = g_fp_free;
     g_fp_free = i;
 }
@@ -293,11 +314,13 @@ static void fp_unref(struct inode *ino, uint64_t pgoff){
 static void fp_ref_page(uintptr_t page){
     uint64_t lk;
     spin_lock_irqsave(&g_fp_lock, lk);
-    for(uint32_t i = 0; i < FP_MAX_ENTRIES; i ++){
+    uint32_t i = g_fp_phash[fp_phash(page)];
+    while(i != FP_NIL){
         if(g_fp_ent[i].fp_page == page && g_fp_ent[i].fp_refs){
             g_fp_ent[i].fp_refs ++;
             break;
         }
+        i = g_fp_ent[i].fp_phnext;
     }
     spin_unlock_irqrestore(&g_fp_lock, lk);
 }
@@ -347,6 +370,9 @@ uintptr_t vmm_file_shared_page(vm_area_t *vma, uintptr_t page_va){
     uint32_t b = fp_hash(ino, pgoff);
     g_fp_ent[i].fp_next = g_fp_hash[b];
     g_fp_hash[b] = i;
+    uint32_t ph = fp_phash((uintptr_t)pg);
+    g_fp_ent[i].fp_phnext = g_fp_phash[ph];
+    g_fp_phash[ph] = i;
     spin_unlock_irqrestore(&g_fp_lock, lk);
     return (uintptr_t)pg;
 }
@@ -996,6 +1022,11 @@ int vmm_mprotect(mm_struct *mm, uintptr_t vaddr, uint64_t length, uint64_t prot)
         if (prot & VM_WRITE) pte_flags |= PTE_WRITABLE;
         if (!(prot & VM_EXEC) && cpu_nx_enabled) pte_flags |= PTE_NO_EXECUTE;
         if ((keep & PTE_COW) && (prot & VM_WRITE)) pte_flags &= ~PTE_WRITABLE;
+        //私有文件映射的共享页不能直接放开写, 写时要走复制
+        if ((keep & PTE_SHARED_FILE) && (prot & VM_WRITE)){
+            vm_area_t *pv = find_vma(mm, va);
+            if(pv && pv->vm_file && !(pv->vm_flags & VM_SHARED))pte_flags &= ~PTE_WRITABLE;
+        }
         *pte = paddr | pte_flags | keep;
         __asm__ volatile("invlpg (%0)" : : "r"(va) : "memory");
     }
