@@ -1,4 +1,4 @@
-# Reedx Beta 0.0.2 Pre-release
+# Reedx Beta 0.0.2
 
 English | [中文](README.md)
 
@@ -16,6 +16,8 @@ English | [中文](README.md)
 - Added block device layer: block abstraction, block cache, partition scanning
 - Added virtual file systems: devtmpfs, procfs, sysfs, ramfs, minimal cgroup2
 - Support for mount namespaces, bind mounts, hard links, symbolic links
+- More detailed partition/block device info; fixed free block count not updated after writing a partition
+- `/proc/mounts` now outputs the real device source, `proc` type name and `ro`/`rw`; added `/proc/<pid>/fdinfo`
 ### Process and Permissions
 - Complete process identity
 - Generic permission checking
@@ -23,16 +25,25 @@ English | [中文](README.md)
 - AF_UNIX (stream/datagram) and AF_NETLINK sockets, supporting SCM_RIGHTS/SCM_CREDENTIALS
 - poll (LT+ET), inotify, eventfd / timerfd / signalfd / pidfd / memfd
 - Unified poll/select/epoll readiness and wakeup framework
-- ptrace
+- ptrace; `strace` now runs directly (fixed PEEK*/POKE* ABI, GETEVENTMSG, GET_SYSCALL_INFO op/size and exec stop semantics; can read/write tracee's not-present/COW/shared-file pages)
 ### System Calls and Kernel Capabilities
-- System calls expanded from 94 to 212
+- System calls expanded from 94 to 214 (added `getrusage`, `times`)
 - Memory management completed with demand paging, COW, mprotect, mmap/munmap, file mapping writeback, lazy user stack
-- Signal subsystem improved
+- Demand-paged ELF loading: file segments faulted in on demand, only top 8 stack pages prefaulted, BSS/tails yield zero pages on demand, exec arg buffers allocated in 64KB chunks
+- Read-only pages of private file mappings share one physical page across processes, copied on write; file page cache and block cache limits scale with physical memory
+- Signal subsystem improved (including EINTR semantics)
+- Added CPU probing module; `/proc/cpuinfo` reports model name, cache, core count, feature flags, address widths, etc.
+- `/proc/<pid>/status` adds thread count and ignored/caught signal sets; added `/sys/class/tty/tty0/active`
+- Track user/kernel CPU time for processes and children
+- Scheduler wakeups insert at the head of the ready queue
+- Fixed 39 behavioral defects found by syscall audit; fixed bash hang on Ctrl+Z, shutdown hang, task list race, shared fd table reference issues, wait4/waitid lost wakeups and a wait-node NULL dereference
 ### Drivers and Terminal
 - Character device registry
 - Terminal supports full ANSI (colors/cursor/scroll regions, etc.), termios line discipline, DSR response
 - Terminal output changed to asynchronous buffering, improving write speed
 - NVMe/AHCI timeout recovery, ACPI _S5 shutdown
+### Build
+- Kernel is now built with `-O2`, with SSE/SSE2/MMX/x87/AVX instructions disabled, plus `-std=gnu99`, `-fno-strict-aliasing`, etc.; toolchain prefix can be overridden via `CROSS_COMPILE`
 
 ## API Interface
 
@@ -53,7 +64,7 @@ English | [中文](README.md)
 - **Return value**: Non-negative on success; `-errno` on failure (e.g., `-ENOENT`, `-EINVAL`)
 - **Clobbered registers**: `rcx`, `r11` (hardware behavior of the `syscall` instruction; all other registers are preserved by the kernel as-is)
 
-A total of 212 system call numbers are registered; the table below is grouped by function. Stub/empty implementations are noted in the description.
+A total of 214 system call numbers are registered; the table below is grouped by function. Stub/empty implementations are noted in the description.
 
 #### File and I/O
 
@@ -284,6 +295,8 @@ A total of 212 system call numbers are registered; the table below is grouped by
 | No. | Name | Description |
 |-----|------|-------------|
 | 97  | `getrlimit` | Get resource limits |
+| 98  | `getrusage` | Get resource usage of a process and its children (CPU time) |
+| 100 | `times` | Get process time statistics (tms) |
 | 140 | `getpriority` | Get process priority |
 | 141 | `setpriority` | Set process priority |
 | 146 | `sched_get_priority_max` | Scheduling policy priority maximum |
@@ -408,7 +421,7 @@ typedef struct boot_param {
 └─SYS
   └─KERNEL.ELF
 ```
-### BOOT.CFG:
+### BOOTCFG.TXT:
 ```text
 QD
 ```

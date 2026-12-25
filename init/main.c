@@ -96,9 +96,9 @@ static void user_main_end(void) {
 void fill_utsname(){
     strcpy(system_utsname.sysname,"Reedx");
     strcpy(system_utsname.nodename,"(none)");
-    strcpy(system_utsname.release,KERNEL_VERSION);
+    strcpy(system_utsname.release,KERNEL_VERSION " Happy New Year!!!");
     sprintf(SYSTEM_buildStamp,"Reedx version %s built on %s by %s %s",KERNEL_VERSION,REEDX_BUILD_TIME,COMPILER_NAME,COMPILER_VERSION);
-    sprintf(system_utsname.version,"Reedx Kernel #%d %s",REEDX_BUILD_NUM,REEDX_BUILD_TIME);
+    sprintf(system_utsname.version,"Reedx Kernel built on %s",REEDX_BUILD_TIME);
     strcpy(system_utsname.machine,"x86_64");
     strcpy(system_utsname.domainname,"(none)");
     printk(PRINTK_INFO"%s",SYSTEM_buildStamp);
@@ -128,6 +128,9 @@ void KernelMain(){
     setup_idt();
     setup_exceptions();
     cpu_init_cr4();//配置CR4(SSE/FSGSBASE)
+    //彻底切换内核所有信息到高半区
+    switch_kernel_info_to_high();
+    switch_kernel_stack_to_high();
     tsc_calibrate();//校准TSC
     rtc_init();//初始化时钟
     InitAPIC();//初始化APIC
@@ -136,13 +139,8 @@ void KernelMain(){
     fill_utsname();//填充系统信息
     KeyboardInit();//初始化键盘
     InitSyscall();//初始化系统调用
-    //彻底切换内核所有信息到高半区
-    switch_kernel_info_to_high();
-    switch_kernel_stack_to_high();
     sti();//启用中断
     if(!InitDiskAndFs())printk(PRINTK_WARNING"Disk init failed!");//初始化磁盘及文件系统
-    FsMkdir("/tmp", 01777);
-    FsMount("tmpfs", "/tmp");
     //创建首个用户程序
     mm_struct* umm = vmm_create_address_space();
     if(!umm)SYSTEM_STOP();

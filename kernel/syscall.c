@@ -35,9 +35,6 @@
 #include <irq.h>
 #include <acpi/power.h>
 
-// #define DEBUG_SYSCALL_PROGRAM
-#define DEBUG_SYSCALL_PROGRAM_NAME "strace"
-
 static inline uint64_t rdmsr(uint32_t msr){
 	uint32_t low, high;
 	__asm__ volatile ("rdmsr" : "=a"(low), "=d"(high) : "c"(msr));
@@ -829,9 +826,6 @@ static long sys_ftruncate(long fd, long length, long a3, long a4, long a5, long 
 
 /*
  * int fsync(int fd) / int fdatasync(int fd)
- * write() 已经把数据直接写到设备(AHCI/ATA 驱动同步等完成), 没有写回缓存,
- * 所以这里校验一下fd就可以直接成功。
- * (nano 存盘时会调它, 不实现就会报 "Function not implemented")
  */
 static long sys_fsync(long fd, long b, long c, long a4, long a5, long a6){
 	(void)b; (void)c; (void)a4; (void)a5; (void)a6;
@@ -877,10 +871,6 @@ static long sys_sysinfo(long info, long a2, long a3, long a4, long a5, long a6){
 	return 0;
 }
 
-/*
- * int sethostname(const char *name, size_t len)
- * int setdomainname(const char *name, size_t len)
- */
 static long set_uts_field(char *dst, int dstsz, long name, long len){
 	if(!name)return -EINVAL;
 	if(len < 0 || len > dstsz - 1)return -EINVAL;
@@ -891,12 +881,14 @@ static long set_uts_field(char *dst, int dstsz, long name, long len){
 	return 0;
 }
 
+//int sethostname(const char *name, size_t len):设置主机名
 static long sys_sethostname(long name, long len, long a3, long a4, long a5, long a6){
 	(void)a3; (void)a4; (void)a5; (void)a6;
 	if(!current_task)return -EPERM;
 	return set_uts_field(system_utsname.nodename, (int)sizeof(system_utsname.nodename), name, len);
 }
 
+//int setdomainname(const char *name, size_t len)：设置域名
 static long sys_setdomainname(long name, long len, long a3, long a4, long a5, long a6){
 	(void)a3; (void)a4; (void)a5; (void)a6;
 	if(!current_task)return -EPERM;
@@ -943,12 +935,6 @@ static long sys_fstatfs(long fd, long buf, long a3, long a4, long a5, long a6){
     return 0;
 }
 
-/*
- * int chmod(const char *path, mode_t mode)
- * int fchmod(int fd, mode_t mode)
- * int fchmodat(int dirfd, const char *pathname, mode_t mode, int flags)
- * FAT32 没有权限位, 当成功处理(否则程序会因 ENOSYS 报错)
- */
 /*
  * int chmod(const char *path, mode_t mode)
  * 按路径修改权限位
@@ -1337,7 +1323,7 @@ static long sys_lseek(long fd, long off, long whence, long a4, long a5, long a6)
 /*DeepSeek V4 Flash*/
 /*
  * int lstat(const char *path, struct stat *buf)
- * 不跟随末段符号链接,给出链接自身的信息
+ * 获取文件信息，不跟随符号链接
  */
 static long sys_lstat(long path, long buf, long a3, long a4, long a5, long a6){
 	(void)a3; (void)a4; (void)a5; (void)a6;
@@ -1400,8 +1386,7 @@ static long sys_openat(long dirfd, long path, long flags, long mode, long a5, lo
 	char name[MAX_NAME];
 	long r = at_split(dirfd, kpath, &dir, name, MAX_NAME);
 	if(r < 0 && r != -ENOSYS)return r;
-	if(r == -ENOSYS)return sys_open(path, flags, mode, 0, 0, 0);//绝对路径 / 相对CWD
-	//dirfd + 单级相对名: 直接在该目录下打开
+	if(r == -ENOSYS)return sys_open(path, flags, mode, 0, 0, 0);
 	int fd;
 	for(fd = 3; fd < MAX_FD; fd++){
 		if(!current_task->files[fd].used)break;
@@ -2028,7 +2013,7 @@ static long fd_write_kbuf(long fd, const char *kbuf, long len){
 
 /*
  * ssize_t writev(int fd, const struct iovec *iov, int iovcnt)
- * 聚合写(TTY输出或文件写入), 返回写入总字节数
+ * 聚合写
  */
 static long sys_writev(long fd, long iov, long iovcnt, long a4, long a5, long a6){
 	(void)a4; (void)a5; (void)a6;
@@ -2142,9 +2127,7 @@ static long sys_readv(long fd, long iov, long iovcnt, long a4, long a5, long a6)
 
 /*
  * int utimensat(int dirfd, const char *path, const struct timespec times[2], int flags)
- * times==NULL: atime/mtime 都设为当前; tv_nsec==UTIME_NOW 设为当前, UTIME_OMIT 保持原值
- * 无符号链接, AT_SYMLINK_NOFOLLOW 忽略; path 为 NULL/空且带 AT_EMPTY_PATH 时作用于 dirfd 自身
- * (glibc 的 futimens(fd,times) 就是 utimensat(fd, NULL, times, 0))
+ * 修改文件时间戳
  */
 static long sys_utimensat(long dirfd, long path, long times, long flags, long a5, long a6){
 	(void)a5; (void)a6;
@@ -2164,7 +2147,6 @@ static long sys_utimensat(long dirfd, long path, long times, long flags, long a5
 			if(i == 0)at = (int64_t)ts[i].tv_sec; else mt = (int64_t)ts[i].tv_sec;
 		}
 	}
-	//path 为 NULL 或空串: 作用于 fd 自身(glibc 的 futimens 走这里)
 	_Bool self = false;
 	char kpath[256];
 	if(!path){
@@ -2412,7 +2394,6 @@ static long sys_time(long tloc, long a2, long a3, long a4, long a5, long a6){
  * int clock_gettime(clockid_t clk_id, struct timespec *tp)
  * 支持实时钟、单调钟、BOOTTIME、RAW与CPU时钟
  */
-//时钟归类: 0=实时钟 1=单调钟 -1=不支持
 static int clock_kind(long clk){
 	switch(clk){
 		case CLOCK_REALTIME:
@@ -2465,7 +2446,7 @@ static long sys_clock_getres(long clk, long tp, long a3, long a4, long a5, long 
 
 /*
  * int clock_nanosleep(clockid_t clk, int flags, const struct timespec *req, struct timespec *rem)
- * sleep()/nanosleep 最终走这里(glibc)
+ * 睡眠指定时间
  */
 static long sys_clock_nanosleep(long clk, long flags, long req, long rem, long a5, long a6){
 	(void)a5; (void)a6;
@@ -2517,17 +2498,16 @@ static long sys_clock_nanosleep(long clk, long flags, long req, long rem, long a
 
 /*
  * int fcntl(int fd, int cmd, ...)
- * 仅支持 F_GETFD/F_GETFL/F_SETFL, 其余-EINVAL
- * 关键: fd 0/1/2 永远"有效"(F_GETFD返回0), 否则glibc会误判标准输出未打开而丢弃输出
+ * 对已打开文件描述符进行通用控制
  */
 static long sys_fcntl(long fd, long cmd, long arg, long a4, long a5, long a6){
 	(void)a4; (void)a5; (void)a6;
 	if(!current_task)return -EBADF;
 	if(fd < 0 || fd >= MAX_FD)return -EBADF;
-	_Bool real = current_task->files[fd].used;//是否为真实表项(文件/管道/已重定向或复制的标准fd)
+	_Bool real = current_task->files[fd].used;
 	if(!real && fd >= 3)return -EBADF;
 	switch(cmd){
-	case F_DUPFD://0: 复制到最小空闲fd(>=arg)
+	case F_DUPFD://0: 复制到最小空闲fd
 	case F_DUPFD_CLOEXEC://1030
 	{
 		long minfd = arg;
@@ -2595,9 +2575,6 @@ static long sys_fcntl(long fd, long cmd, long arg, long a4, long a5, long a6){
 	}
 }
 
-/*
- * int poll(struct pollfd *fds, nfds_t nfds, int timeout)
- */
 #define KPOLL_IN   0x001
 #define KPOLL_OUT  0x004
 #define KPOLL_ERR  0x008
@@ -2607,6 +2584,9 @@ static long sys_fcntl(long fd, long cmd, long arg, long a4, long a5, long a6){
 
 typedef struct { int fd; short events; short revents; } kpollfd_t;
 
+/*
+ * int poll(struct pollfd *fds, nfds_t nfds, int timeout)
+ */
 static long sys_poll(long fds, long nfds, long timeout, long a4, long a5, long a6){
 	(void)a4; (void)a5; (void)a6;
 	if(nfds < 0)return -EINVAL;
@@ -2735,17 +2715,11 @@ static long sys_epoll_pwait2(long epfd, long events, long maxevents, long tsp, l
 	return sys_epoll_wait_common(epfd, events, maxevents, ms, true);
 }
 
-/*
- * int select(int nfds, fd_set *r, fd_set *w, fd_set *e, struct timeval *timeout)
- * int pselect6(int nfds, fd_set *r, fd_set *w, fd_set *e, const struct timespec *ts, const sigset_t *mask)
- * 复用 poll 的就绪判定: 控制台按 TTY_ReadReady 判定, 管道按 pipeReady, 普通文件恒就绪
- */
-#define KSEL_BYTES 128//fd_set = 1024bit
+#define KSEL_BYTES 128
 #define KSEL_IN    0x1
 #define KSEL_OUT   0x2
 #define KSEL_EXC   0x4
 
-//返回0表示fd有效, *revents 填入已就绪事件; 返回-1表示fd无效
 static int sel_fd_check(long fd, int want, int *revents){
 	if(!current_task || fd < 0 || fd >= MAX_FD){
 		*revents = 0;
@@ -2806,6 +2780,7 @@ static long select_common(long nfds, long rfd, long wfd, long efd, uint64_t time
 	}
 }
 
+//int select(int nfds, fd_set *r, fd_set *w, fd_set *e, struct timeval *timeout)：等待多个文件描述符就绪
 static long sys_select(long nfds, long rfd, long wfd, long efd, long timeout, long a6){
 	(void)a6;
 	uint64_t ms = 0;
@@ -2820,6 +2795,7 @@ static long sys_select(long nfds, long rfd, long wfd, long efd, long timeout, lo
 	return select_common(nfds, rfd, wfd, efd, ms, have);
 }
 
+//int pselect6(int nfds, fd_set *r, fd_set *w, fd_set *e, const struct timespec *ts, const sigset_t *mask)
 static long sys_pselect6(long nfds, long rfd, long wfd, long efd, long tsp, long a6){
 	(void)a6;//sigmask 暂不支持(不阻塞待投递信号)
 	uint64_t ms = 0;
@@ -2924,7 +2900,6 @@ static long sys_tkill(long tid, long sig, long c, long a4, long a5, long a6){
 
 /*
  * int sigaltstack(const stack_t *ss, stack_t *old_ss)
- * 无信号处理: 接受设置, 清零旧值(stack_t=24字节)
  */
 static long sys_sigaltstack(long ss, long old_ss, long a3, long a4, long a5, long a6){
 	(void)ss; (void)a3; (void)a4; (void)a5; (void)a6;
@@ -2991,7 +2966,6 @@ static long sys_capset(long hdrp, long datap, long a3, long a4, long a5, long a6
 
 /*
  * int prctl(int option, ...)
- * 只接受systemd等程序常用的选项,其余-EINVAL
  */
 static long sys_prctl(long option, long a2, long a3, long a4, long a5, long a6){
 	(void)a3; (void)a4; (void)a5; (void)a6;

@@ -99,7 +99,7 @@ int InitPrintk(){
 	info_count = 0;
 	console_read = 0;
 	g_klog_seq = 0;
-	CreateKernelThread(task_putlog,4096,"Kernel Log");
+	CreateKernelThread(task_putlog,4096,"[Kernel Log]");
 	return 0;
 }
 

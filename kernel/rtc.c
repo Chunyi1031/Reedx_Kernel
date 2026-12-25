@@ -259,9 +259,7 @@ static void rtc_efi_resync(void){
 void rtc_init(void){
 	rtc_time_t tm;
 	uint64_t raw_epoch;
-	/* 签名校验：排除 ExitBootServices 后被回收的无效 RuntimeServices 指针 */
 	rtc_efi_available = rtc_validate_efi_rt();
-	/* 始终从 CMOS 读取一次作为回退基准 */
 	cmos_read_time(&tm);
 	raw_epoch = date_to_epoch(tm.year, tm.month, tm.day, tm.hour, tm.minute, tm.second);
 #if RTC_IS_UTC

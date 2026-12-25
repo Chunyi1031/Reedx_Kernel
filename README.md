@@ -1,4 +1,4 @@
-# Reedx Beta 0.0.2 Pre-release
+# Reedx Beta 0.0.2
 
 中文 | [English](README_en.md)
 
@@ -16,6 +16,8 @@
 - 新增块设备层：块抽象、块缓存、分区扫描
 - 新增虚拟文件系统：devtmpfs、procfs、sysfs、ramfs、最小 cgroup2
 - 支持挂载命名空间、bind mount、硬链接、符号链接
+- 分区/块设备信息更详细，修复写入分区后未更新空闲块计数
+- `/proc/mounts` 输出真实设备源、`proc` 类型名与 `ro`/`rw`；新增 `/proc/<pid>/fdinfo`
 ### 进程与权限
 - 完整进程身份
 - 通用权限检查
@@ -23,16 +25,25 @@
 - AF_UNIX（流/数据报）与AF_NETLINK socket，支持SCM_RIGHTS/SCM_CREDENTIALS
 - poll（LT+ET）、inotify、eventfd / timerfd / signalfd / pidfd / memfd
 - 统一的poll/select/epoll就绪与唤醒框架
-- ptrace
+- ptrace:已可直接运行 `strace`（修正 PEEK*/POKE* ABI、GETEVENTMSG、GET_SYSCALL_INFO op/长度与 exec 停止语义，支持读写目标进程缺页/COW/共享文件页）
 ### 系统调用与内核能力
-- 系统调用从94个扩到212个
+- 系统调用从94个扩到214个
 - 内存管理补齐按需分页、COW、mprotect、mmap/munmap、文件映射回写、惰性用户栈
-- 信号子系统完善
+- ELF 按需加载：文件段按缺页读入，仅预映射栈顶 8 页，BSS/尾部按需给零页，exec 参数缓冲 64KB 分块
+- 私有文件映射只读页跨进程共享物理页，写入时再复制；文件页缓存/块缓存上限按物理内存自动放大
+- 信号子系统完善（含 EINTR 语义）
+- 新增 CPU 探测模块，`/proc/cpuinfo` 输出型号名、缓存、核心数、特性 flags、地址位宽等
+- `/proc/<pid>/status` 增加线程数、信号忽略/捕获集；新增 `/sys/class/tty/tty0/active`
+- 统计进程及子进程用户态/内核态 CPU 时间
+- 调度唤醒改为插入就绪队列头部
+- 修复 syscall 审计发现的 39 项行为缺陷；修复 Ctrl+Z 导致 bash 卡死、关机卡死、任务链表竞态、共享 fd 表引用、wait4/waitid 丢失唤醒与等待节点空指针崩溃
 ### 驱动与终端
 - 字符设备注册表
 - 终端支持完整ANSI（颜色/光标/滚动区等）、termios行规程、DSR 应答
 - 终端输出改为异步缓冲，提升写入速度
 - NVMe/AHCI超时恢复、ACPI _S5关机
+### 构建
+- 内核改为 `-O2` 编译，禁用 SSE/SSE2/MMX/x87/AVX 等指令，增加 `-std=gnu99`、`-fno-strict-aliasing` 等选项，工具链前缀可用 `CROSS_COMPILE` 覆盖
 
 ## API接口
 
@@ -53,7 +64,7 @@
 - **返回值**：成功为非负值；失败为 `-errno`（例如 `-ENOENT`、`-EINVAL`）
 - **被破坏寄存器**：`rcx`、`r11`（`syscall` 指令的硬件行为，其余寄存器由内核原样保留）
 
-共注册212个系统调用号，下表按功能分组；桩实现/空实现在说明中标注。
+共注册214个系统调用号，下表按功能分组；桩实现/空实现在说明中标注。
 
 #### 文件与 I/O
 
@@ -284,6 +295,8 @@
 | 号 | 名称 | 说明 |
 |----|------|------|
 | 97  | `getrlimit` | 获取资源限制 |
+| 98  | `getrusage` | 获取进程/子进程资源用量（CPU 时间） |
+| 100 | `times` | 获取进程时间统计（tms） |
 | 140 | `getpriority` | 获取进程优先级 |
 | 141 | `setpriority` | 设置进程优先级 |
 | 146 | `sched_get_priority_max` | 调度策略优先级上限 |
@@ -408,7 +421,7 @@ typedef struct boot_param {
 └─SYS
   └─KERNEL.ELF
 ```
-### BOOT.CFG:
+### BOOTCFG.TXT:
 ```text
 QD
 ```

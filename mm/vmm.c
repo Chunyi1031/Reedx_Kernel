@@ -99,7 +99,7 @@ void switch_kernel_info_to_high(void) {
     uintptr_t old_rsp;
     __asm__ volatile("mov %%rsp, %0" : "=r"(old_rsp));//获取栈
     uintptr_t new_rsp = PHYS_TO_VIRT(old_rsp);
-    //确保当前 RSP 所在页及前一页在高地址已映射（栈向下增长）
+    //确保当前RSP所在页及前一页在高地址已映射
     uintptr_t cur_page = old_rsp & PAGE_MASK;
     for (int i = 0; i < 2; i++) {
         uintptr_t pa = cur_page - i * PAGE_SIZE;
