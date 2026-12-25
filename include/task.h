@@ -90,6 +90,7 @@ typedef struct task_struct {
     int                 ptrace_sig;  //恢复时注入的信号
     int                 ptrace_event;//停止事件类型
     int                 ptrace_insys;//正在执行系统调用
+    int                 ptrace_exec_trap;//exec后待补的SIGTRAP停止
     uint64_t            ptrace_nr;   //暂存的调用号
     uint64_t            ptrace_args[6];//暂存的六个参数
     uint64_t            ptrace_rip;  //入口快照:用户RIP

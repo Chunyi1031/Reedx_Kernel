@@ -10,6 +10,7 @@
 #include <syscalls.h>
 #include <kstring.h>
 #include <print.h>
+#include <mm/pmm.h>
 #include <mm/pgtables.h>
 #include <mm/vmm.h>
 #include <poll.h>
@@ -48,6 +49,11 @@ static void ptrace_stop_current(int event, int stopsig){
     SignalSend(tr, SIGCHLD, 1, t->pid, 0);
     while(t->ptrace_stopped){
         t->state = TASK_BLOCKED;
+        //设阻塞状态前已被恢复
+        if(!t->ptrace_stopped){
+            t->state = TASK_RUNNING;
+            break;
+        }
         schedule();
     }
     t->state = TASK_RUNNING;
@@ -66,6 +72,11 @@ static void ptrace_pending_stop(void){
     SignalSend(tr, SIGCHLD, 1, t->pid, 0);
     while(t->ptrace_stopped){
         t->state = TASK_BLOCKED;
+        //设阻塞状态前已被恢复
+        if(!t->ptrace_stopped){
+            t->state = TASK_RUNNING;
+            break;
+        }
         schedule();
     }
     t->state = TASK_RUNNING;
@@ -74,9 +85,19 @@ static void ptrace_pending_stop(void){
 void PtraceExecStop(void){
     task_struct *t = current_task;
     if(!t || !t->ptracer)return;
-    t->ptrace_insys = 0;//地址空间已换,不再发出口停止
-    if(t->ptrace_opts & PTRACE_O_TRACEEXEC)ptrace_stop_current(PTRACE_EVENT_EXEC, SIGTRAP);
-    else ptrace_stop_current(0, SIGTRAP);
+    //exec后暴露给tracer的是新程序入口状态
+    t->ptrace_rip = PT_FRAME[PT_RIP];
+    t->ptrace_rsp = PT_FRAME[PT_RSP];
+    for(int i = 0;i < 6;i ++)t->ptrace_args[i] = 0;
+    t->ptrace_rax = 0;
+    if(t->ptrace_opts & PTRACE_O_TRACEEXEC){
+        ptrace_stop_current(PTRACE_EVENT_EXEC, SIGTRAP);
+    }else if(t->ptrace_sycall){
+        t->ptrace_exec_trap = 1;
+    }else{
+        t->ptrace_insys = 0;
+        ptrace_stop_current(0, SIGTRAP);
+    }
 }
 
 void PtraceSyscallEntry(long nr, long a1, long a2, long a3, long a4, long a5, long a6){
@@ -94,6 +115,7 @@ void PtraceSyscallEntry(long nr, long a1, long a2, long a3, long a4, long a5, lo
     t->ptrace_rsp = PT_FRAME[PT_RSP];
     t->ptrace_rax = 0;
     t->ptrace_insys = 1;
+    t->ptrace_exec_trap = 0;
     if(t->ptracer && t->ptrace_sycall)ptrace_stop_current(PTRACE_EVENT_SYSCALL_ENTRY,(t->ptrace_opts & PTRACE_O_TRACESYSGOOD) ? PT_SIG_SYSCALL : 5);
 }
 
@@ -107,6 +129,10 @@ void PtraceSyscallExit(long ret){
     t->ptrace_rip = PT_FRAME[PT_RIP];
     t->ptrace_rsp = PT_FRAME[PT_RSP];
     if(t->ptracer && t->ptrace_sycall)ptrace_stop_current(PTRACE_EVENT_SYSCALL_EXIT,(t->ptrace_opts & PTRACE_O_TRACESYSGOOD) ? PT_SIG_SYSCALL : 5);
+    if(t->ptrace_exec_trap){
+        t->ptrace_exec_trap = 0;
+        ptrace_stop_current(0, SIGTRAP);
+    }
 }
 
 //按tracer查找它正在等报告的停止任务
@@ -133,6 +159,65 @@ _Bool PtraceHasTracee(pid_t tracer){
     return false;
 }
 
+//把目标进程的缺页按VMA填入页表
+static int ptrace_fault_page(task_struct *t, uintptr_t page, int write){
+    mm_struct *mm = t->mm;
+    vm_area_t *vma = find_vma(mm, page);
+    if(!vma)return 1;
+    if(write && !(vma->vm_flags & VM_WRITE))return 1;
+    uint64_t flags = PTE_PRESENT | PTE_USER;
+    //私有文件映射的读页优先映射共享文件页
+    if(vma->vm_file && !(vma->vm_flags & VM_SHARED) && !write){
+        uintptr_t spage = vmm_file_shared_page(vma, page);
+        if(spage){
+            flags |= PTE_SHARED_FILE;
+            if(!(vma->vm_flags & VM_EXEC) && cpu_nx_enabled) flags |= PTE_NO_EXECUTE;
+            if(vmm_map_user_page(mm, page, spage, flags) != 0){
+                vmm_file_shared_unref(vma, page);
+                return 1;
+            }
+            mm->rss ++;
+            return 0;
+        }
+    }
+    void *pa = Pmm_Malloc(1);
+    if(!pa)return 1;
+    memset((void*)PHYS_TO_VIRT((uintptr_t)pa), 0, PAGE_SIZE);
+    if(vma->vm_file){
+        if(vmm_file_fill_page(vma, page, (uintptr_t)pa) != 0){
+            Pmm_Free(pa, 1);
+            return 1;
+        }
+    }
+    if(vma->vm_flags & VM_WRITE)flags |= PTE_WRITABLE;
+    if(!(vma->vm_flags & VM_EXEC) && cpu_nx_enabled) flags |= PTE_NO_EXECUTE;
+    if(vmm_map_user_page(mm, page, (uintptr_t)pa, flags) != 0){
+        Pmm_Free(pa, 1);
+        return 1;
+    }
+    mm->rss ++;
+    return 0;
+}
+
+//把目标进程的COW/共享文件页复制成私有可写页
+static int ptrace_break_page(task_struct *t, uintptr_t page, uint64_t *pte){
+    mm_struct *mm = t->mm;
+    vm_area_t *vma = find_vma(mm, page);
+    if(!vma || !(vma->vm_flags & VM_WRITE))return 1;
+    uint64_t entry = *pte;
+    uintptr_t oldp = pte_get_paddr(entry);
+    void *np = Pmm_Malloc(1);
+    if(!np)return 1;
+    memcpy((void*)PHYS_TO_VIRT((uintptr_t)np), (void*)PHYS_TO_VIRT(oldp), PAGE_SIZE);
+    uint64_t nf = PTE_PRESENT | PTE_USER | PTE_WRITABLE;
+    if(entry & PTE_NO_EXECUTE)nf |= PTE_NO_EXECUTE;
+    *pte = (uintptr_t)np | nf;
+    __asm__ volatile("invlpg (%0)" : : "r"(page) : "memory");
+    if(entry & PTE_SHARED_FILE)vmm_file_shared_unref(vma, page);
+    else Pmm_Free((void*)oldp, 1);
+    return 0;
+}
+
 //按被跟踪进程的地址空间读写用户内存
 static int ptrace_peer_rw(task_struct *t, uint64_t va, void *buf, uint64_t n, int write){
     mm_struct *mm = t->mm;
@@ -146,8 +231,15 @@ static int ptrace_peer_rw(task_struct *t, uint64_t va, void *buf, uint64_t n, in
         void *kva;
         if(chunk > n)chunk = n;
         pte = (uintptr_t*)get_pte((uintptr_t)mm->pgd, page, 0, 0);
-        if(!pte || !((*pte) & PTE_PRESENT))return 1;
-        if(write && !((*pte) & (PTE_WRITABLE | PTE_COW)))return 1;
+        if(!pte || !((*pte) & PTE_PRESENT)){
+            if(ptrace_fault_page(t, page, write))return 1;
+            pte = (uintptr_t*)get_pte((uintptr_t)mm->pgd, page, 0, 0);
+            if(!pte || !((*pte) & PTE_PRESENT))return 1;
+        }
+        if(write && !((*pte) & PTE_WRITABLE)){
+            if((*pte & (PTE_COW | PTE_SHARED_FILE)) == 0)return 1;
+            if(ptrace_break_page(t, page, pte))return 1;
+        }
         kva = (void*)PHYS_TO_VIRT((uintptr_t)((*pte & 0x000FFFFFFFFFF000ULL) + off));
         if(write)memcpy(kva, p, chunk);
         else     memcpy(p, kva, chunk);
@@ -170,6 +262,11 @@ static void ptrace_fill_regs(const task_struct *t, struct pt_regs64 *r){
     r->r9       = t->ptrace_args[5];
     r->rip      = t->ptrace_rip;
     r->rsp      = t->ptrace_rsp;
+    if((!r->rip || !r->rsp) && t->kernel_stack){
+        uint64_t *f = (uint64_t*)((uintptr_t)t->kernel_stack + t->stack_size - 128);
+        if(!r->rip)r->rip = f[12];
+        if(!r->rsp)r->rsp = f[15];
+    }
     r->cs       = 0x33;
     r->ss       = 0x2B;
     r->eflags   = 0x202;
@@ -238,7 +335,11 @@ long sys_ptrace(long request, long pid, long addr, long data, long a5, long a6){
         t->ptrace_opts = (uint32_t)data;
         return 0;
     case PTRACE_GETEVENTMSG:
-        return 0;
+        {
+            uint64_t msg = (uint64_t)t->pid;
+            if(copy_to_user((void*)data, &msg, sizeof(msg)))return -EFAULT;
+            return 0;
+        }
     case PTRACE_GETREGS:
         if(!t->ptrace_insys && !t->ptrace_stopped)return -ESRCH;
         {
@@ -299,21 +400,30 @@ long sys_ptrace(long request, long pid, long addr, long data, long a5, long a6){
         {
             ptrace_syscall_info_k_t info;
             uint64_t cap = (uint64_t)addr;
-            uint64_t n;
+            uint64_t n, total;
             memset(&info, 0, sizeof(info));
             if(t->ptrace_event == PTRACE_EVENT_SYSCALL_ENTRY){
                 info.op = 1;
                 info.entry.nr = t->ptrace_nr;
                 for(int i = 0;i < 6;i ++)info.entry.args[i] = t->ptrace_args[i];
-            }else{
+                total = 24 + 8 + 48;
+            }else if(t->ptrace_event == PTRACE_EVENT_SYSCALL_EXIT){
                 info.op = 2;
                 info.out.rval = (int64_t)t->ptrace_rax;
                 info.out.is_error = (t->ptrace_rax > (uint64_t)-4096) ? 1 : 0;
+                total = 24 + 8 + 1;
+            }else{
+                total = 24;
             }
             info.arch = 0xC000003EU;
             info.ip = t->ptrace_rip;
             info.sp = t->ptrace_rsp;
-            n = cap < sizeof(info) ? cap : sizeof(info);
+            if((!info.ip || !info.sp) && t->kernel_stack){
+                uint64_t *f = (uint64_t*)((uintptr_t)t->kernel_stack + t->stack_size - 128);
+                if(!info.ip)info.ip = f[12];
+                if(!info.sp)info.sp = f[15];
+            }
+            n = cap < total ? cap : total;
             if(n && copy_to_user((void*)data, &info, n))return -EFAULT;
             return (long)n;
         }
@@ -321,14 +431,15 @@ long sys_ptrace(long request, long pid, long addr, long data, long a5, long a6){
     case PTRACE_PEEKDATA:
         {
             uint64_t v = 0;
-            if(ptrace_peer_rw(t, (uint64_t)addr, &v, sizeof(v), 0))return -EFAULT;
-            return (long)v;
+            if(ptrace_peer_rw(t, (uint64_t)addr, &v, sizeof(v), 0))return -EIO;
+            if(copy_to_user((void*)data, &v, sizeof(v)))return -EFAULT;
+            return 0;
         }
     case PTRACE_POKETEXT:
     case PTRACE_POKEDATA:
         {
             uint64_t v = (uint64_t)data;
-            if(ptrace_peer_rw(t, (uint64_t)addr, &v, sizeof(v), 1))return -EFAULT;
+            if(ptrace_peer_rw(t, (uint64_t)addr, &v, sizeof(v), 1))return -EIO;
             return 0;
         }
     case PTRACE_KILL:

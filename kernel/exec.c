@@ -22,7 +22,6 @@
 #include <pipe.h>
 #include <socket.h>
 #include <ptrace.h>
-#include <irq.h>
 
 #define EXEC_STACK_PAGES  2048     //用户栈大小(8MB)
 #define EXEC_STACK_PREFAULT_PAGES 8    //栈顶预映射页数,其余按需缺页
@@ -288,7 +287,7 @@ static void exec_set_cmdline(task_struct *t, char *const argv[], int argc){
 }
 
 //用已打开的文件加载并执行新程序,接管f的关闭
-static int do_execve_fs(fs_file_t *f, char *const argv[], char *const envp[]){
+static int do_execve_fs(const char *path, fs_file_t *f, char *const argv[], char *const envp[]){
     if(!current_task || !current_task->mm){
         FsClose(f);
         return -ENOENT;
@@ -385,6 +384,16 @@ static int do_execve_fs(fs_file_t *f, char *const argv[], char *const envp[]){
         argv_va[i] = sp;
     }
     sp &= ~0xFULL;//16字节对齐
+    //AT_EXECFN:被执行的路径字符串
+    uintptr_t execfn_addr = 0;
+    if(path){
+        int plen = (int)strlen(path);
+        if(plen < EXEC_ARG_MAX){
+            sp -= (uint64_t)plen + 1;
+            if(exec_write_mem(new_mm, sp, path, (uint64_t)plen + 1))goto fail;
+            execfn_addr = sp;
+        }
+    }
     //AT_RANDOM:16字节随机数据(栈canary等)
     uint64_t rnd[2];
     rnd[0] = rdtsc();
@@ -410,6 +419,7 @@ static int do_execve_fs(fs_file_t *f, char *const argv[], char *const envp[]){
         {AT_ENTRY,  info.entry},
         {AT_SECURE, (set_euid || set_egid) ? 1U : 0U},
         {AT_RANDOM, random_addr},
+        {AT_EXECFN, execfn_addr},
         {AT_NULL,   0},
     };
     int auxv_cnt = (int)(sizeof(auxv) / sizeof(auxv[0]));
@@ -477,7 +487,7 @@ int do_execve(const char *path, char *const argv[], char *const envp[]){
     if(!current_task || !current_task->mm) return -1;
     fs_file_t f;
     if(FsOpen(path, O_RDONLY, &f) != 0) return -ENOENT;
-    return do_execve_fs(&f, argv, envp);
+    return do_execve_fs(path, &f, argv, envp);
 }
 
 //解析文件头部的#!行
@@ -630,7 +640,7 @@ static long exec_common(const char *path_in, long argv, long envp){
         nargv[k] = NULL;
         r = do_execve(interp, nargv, envc ? kenvp : NULL);
     }else{
-        r = do_execve_fs(&tf, argc ? kargv : NULL, envc ? kenvp : NULL);
+        r = do_execve_fs(kpath, &tf, argc ? kargv : NULL, envc ? kenvp : NULL);
     }
     exec_argbuf_free(&ab);
     if(r == 0){

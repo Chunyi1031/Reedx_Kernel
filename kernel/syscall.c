@@ -35,6 +35,9 @@
 #include <irq.h>
 #include <acpi/power.h>
 
+// #define DEBUG_SYSCALL_PROGRAM
+#define DEBUG_SYSCALL_PROGRAM_NAME "strace"
+
 static inline uint64_t rdmsr(uint32_t msr){
 	uint32_t low, high;
 	__asm__ volatile ("rdmsr" : "=a"(low), "=d"(high) : "c"(msr));
@@ -3474,16 +3477,26 @@ long sys_waitpid(long pid, long wstatus, long options, long a4, long a5, long a6
 		wq->prev->next = &current_task->wait_node;
 		wq->prev = &current_task->wait_node;
 		current_task->state = TASK_BLOCKED;
-		//5.双检:挂队列期间子进程可能恰好退出(wake_up已错过)
+		//5.双检:挂队列期间子进程可能已退出/停止,或有信号到达
 		zombie = TaskFindZombie(current_task->pid, child_pid);
-		if(zombie){
-			//自摘除等待队列
-			current_task->wait_node.prev->next = current_task->wait_node.next;
-			current_task->wait_node.next->prev = current_task->wait_node.prev;
-			current_task->wait_node.prev = NULL;
-			current_task->wait_node.next = NULL;
-			current_task->state = TASK_RUNNING;
-			break;
+		{
+			int wake = zombie != NULL;
+			if(!wake){
+				task_struct *ps = PtraceFindStopped(current_task->pid, child_pid);
+				task_struct *js2 = JobFindStopped(current_task->pid, child_pid);
+				if(ps || (js2 && ((options & WUNTRACED) || js2->ptracer)) || SignalPending())wake = 1;
+			}
+			if(wake){
+				//节点可能已被唤醒者摘走,只摘仍在队列里的
+				if(current_task->wait_node.prev && current_task->wait_node.next){
+					current_task->wait_node.prev->next = current_task->wait_node.next;
+					current_task->wait_node.next->prev = current_task->wait_node.prev;
+					current_task->wait_node.prev = NULL;
+					current_task->wait_node.next = NULL;
+				}
+				current_task->state = TASK_RUNNING;
+				continue;
+			}
 		}
 		schedule();//让出CPU,被子进程退出唤醒后重新扫描
 	}
@@ -3565,10 +3578,12 @@ static long sys_waitid(long idtype, long id, long infop, long options, long rusa
 		current_task->state = TASK_BLOCKED;
 		zombie = TaskFindZombie(current_task->pid, child_pid);//双检
 		if(zombie){
-			current_task->wait_node.prev->next = current_task->wait_node.next;
-			current_task->wait_node.next->prev = current_task->wait_node.prev;
-			current_task->wait_node.prev = NULL;
-			current_task->wait_node.next = NULL;
+			if(current_task->wait_node.prev && current_task->wait_node.next){
+				current_task->wait_node.prev->next = current_task->wait_node.next;
+				current_task->wait_node.next->prev = current_task->wait_node.prev;
+				current_task->wait_node.prev = NULL;
+				current_task->wait_node.next = NULL;
+			}
 			current_task->state = TASK_RUNNING;
 			break;
 		}
@@ -3759,7 +3774,10 @@ static syscall_fn syscall_table[SYSCALL_TABLE_SIZE];
 //系统调用分发器
 long syscall_dispatch(long num, long a1, long a2, long a3, long a5, long a6){
    if(num < 0 || num >= SYSCALL_TABLE_SIZE)return -ENOSYS;
-    //获取处理函数
+#ifdef DEBUG_SYSCALL_PROGRAM
+   if(strcmp(current_task->name,DEBUG_SYSCALL_PROGRAM_NAME) == 0)printk(PRINTK_INFO ":%ld(%lx,%lx,%lx,%lx,%lx)", num, a1, a2, a3, a5, a6);
+#endif
+   //获取处理函数
    syscall_fn fn = syscall_table[num];
    if(!fn)return -ENOSYS;
    TaskAcctTime(1);//进入内核前的用户态时间
